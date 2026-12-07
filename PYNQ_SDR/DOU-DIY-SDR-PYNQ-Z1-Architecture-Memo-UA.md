@@ -2,7 +2,7 @@
 
 > **Автор:** Микола Федчик (Mykola Fedchyk)  
 > **Призначення:** Інженерне технічне завдання, верифікований розподіл виводів кристала XC7Z020-1CLG400C та фізичний конструктив тричастинного програмно-визначуваного радіокомплексу на базі Digilent PYNQ-Z1 (Rev. C) і сервера NVIDIA Jetson AGX Orin 64GB.  
-> **Пов'язані документи:** [Частина 1](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md) · [Частина 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md) · [Частина 3](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md) · [Курс «Основи радіоланцюгів»](../Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md)
+> **Пов'язані документи:** [Частина 1](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md) · [Частина 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md) · [Частина 3](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md) · [Курс «Основи радіоланцюгів»](../Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part1-Waves-RCL-Pico-UA.md)
 
 ---
 

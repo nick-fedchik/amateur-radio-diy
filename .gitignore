@@ -17,6 +17,9 @@ fp-info-cache
 *.o
 *.out
 
+# Internal editorial memos (kept locally only)
+Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md
+
 # OS / editor files
 .DS_Store
 *~

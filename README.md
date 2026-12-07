@@ -13,7 +13,6 @@
 
 Науково-популярний лабораторний практикум для розробників ПЗ, студентів інженерних спеціальностей і радіоаматорів-початківців на базі безпаяльних макетних плат Global BB-801 / BB-102, мікроконтролерів Raspberry Pi Pico 2 WH (RP2350) та трансиверів LoRa SX1262:
 
-- **[Методичний і технічний стандарт курсу](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md)**
 - **[Частина 1. Електромагнітні хвилі, RCL-кола, резонанс Томсона, діод Шотткі й аналоговий приймач із варикапним налаштуванням](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part1-Waves-RCL-Pico-UA.md)**
 - **[Частина 2. Амплітудна і телеграфна модуляція, настільний індуктивний маячок, теорема Котельникова—Найквіста—Шеннона, АЦП та програмне АРУ на RP2350](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part2-Resonance-Modulation-AM-UA.md)**
 - **[Частина 3. Супергетеродин, дзеркальний канал, односмугова модуляція (SSB), синтезатор Si5351A, змішувач Тейло та квадратурний I/Q SDR](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part3-Heterodyne-IQ-SDR-Pico-UA.md)**
