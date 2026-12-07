@@ -15,7 +15,7 @@
 
 - **[Методичний і технічний стандарт курсу](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md)**
 - **[Частина 1. Електромагнітні хвилі, RCL-кола, резонанс Томсона, діод Шотткі й аналоговий приймач із варикапним налаштуванням](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part1-Waves-RCL-Pico-UA.md)**
-- **[Частина 2. Ампітудна і телеграфна модуляція, настільний індуктивний маячок, теорема Котельникова—Найквіста—Шеннона, АЦП та програмне АРУ на RP2350](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part2-Resonance-Modulation-AM-UA.md)**
+- **[Частина 2. Амплітудна і телеграфна модуляція, настільний індуктивний маячок, теорема Котельникова—Найквіста—Шеннона, АЦП та програмне АРУ на RP2350](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part2-Resonance-Modulation-AM-UA.md)**
 - **[Частина 3. Супергетеродин, дзеркальний канал, односмугова модуляція (SSB), синтезатор Si5351A, змішувач Тейло та квадратурний I/Q SDR](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part3-Heterodyne-IQ-SDR-Pico-UA.md)**
 - **[Частина 4. Лінійна частотна модуляція LoRa (CSS), автономна пакетна мережа Store-and-Forward у стилі FidoNet та мовний вокодер Codec2](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part4-LoRa-Mesh-Fidonet-Codec2-UA.md)**
 - **[Частина 5. Криптографічний захист відкритого радіоканалу за принципом Zero-Trust: Ed25519, X25519, ChaCha20-Poly1305, сліпий репітер та захист від повторів](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part5-Crypto-Auth-ZeroTrust-LoRa-UA.md)**
