@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "RadioCourse")(type "KiCad")(uri "${KIPRJMOD}/../libs/RadioCourse.kicad_sym")(options "")(descr "Course breakout modules"))
+)

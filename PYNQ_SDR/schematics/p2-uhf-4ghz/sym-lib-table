@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "PYNQSDR")(type "KiCad")(uri "${KIPRJMOD}/../libs/PYNQSDR.kicad_sym")(options "")(descr "PYNQ-Z1 SDR engineering symbols"))
+)

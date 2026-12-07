@@ -1,0 +1,22 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+
+# KiCad local state, backups, and temporary ERC/plot outputs
+*.kicad_prl
+*-backups/
+fp-info-cache
+*-erc.rpt
+*.pdf
+
+# HDL / C simulation temporaries
+*.vvp
+*.vcd
+*.o
+*.out
+
+# OS / editor files
+.DS_Store
+*~
