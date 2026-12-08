@@ -1,9 +1,15 @@
 /*
- * zynq_rx_ddc_streamer.c — PYNQ-Z1 S_AXI_HP0 Ring-Buffer DMA -> 1000BASE-T Jumbo UDP Streamer (#1)
+ * SPDX-License-Identifier: MIT
+ *
+ * zynq_rx_ddc_streamer.c — PYNQ-Z1 S_AXI_HP0 Ring-Buffer DMA -> 1000BASE-T UDP Streamer (#1)
  *
  * Streams 4112-byte 0x53445233 frames from rx_ddc_udp_ps7_top to Jetson AGX Orin (UDP port 5004)
- * using batched sendmmsg() from an S_AXI_HP0 physical DDR3 ring buffer (or MMIO spy readout),
- * auditing seq_id continuity across >= 10,000 frames.
+ * via Yocto Linux 7.3.7 PREEMPT_RT driver `/dev/pynq-sdr-ring` (`CONFIG_IO_STRICT_DEVMEM=y` safe,
+ * zero `/dev/mem`):
+ *   - 32 MiB `no-map` DDR3 carveout @ 0x1C000000 mapped via `pgprot_writecombine`
+ *   - Interrupt-driven `poll(POLLIN)` on Zynq `IRQ_F2P[1]` (GIC SPI 30)
+ *   - Hardware Q5.27 IEEE-1588 PHC (`/dev/ptp0`) nanosecond timestamps embedded in each frame
+ *   - Batched `sendmmsg()` UDP transmission + strict `seq_id` & `ptp_timestamp_ns` audit
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -11,6 +17,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -21,13 +28,18 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pynq_sdr_ring_uapi.h"
+
 #define SDR3_MAGIC       0x53445233U
+#define SUBCORE_RX_DDC   0x4444U /* "DD" in STATUS[31:16] */
 #define FRAME_WORDS      1028U
 #define FRAME_BYTES      4112U
 #define SLOT_STRIDE      8192U
-#define RING_SLOTS       256U
+#define RING_SLOTS       1024U   /* 1024 * 8192 B = 8 MiB active window inside 32 MiB carveout */
+#define IRQ_BATCH_FRAMES 8U      /* Coalesce 8 frames (~8.06 ms) per IRQ_F2P[1] wakeup */
 #define SEND_BATCH       16U
 
+/* Child AXI4-Lite register offsets inside rx_ddc_udp_axi_top (accessed via indirect gateway) */
 #define REG_CTRL         0x00U
 #define REG_CH0_INC      0x04U
 #define REG_CH1_INC      0x08U
@@ -36,8 +48,6 @@
 #define REG_STIM_INC1    0x14U
 #define REG_STIM_INC2    0x18U
 #define REG_THRESH_CFG   0x1CU
-#define REG_RING_BASE    0x20U
-#define REG_RING_MASK    0x24U
 #define REG_DMA_WR_CNT   0x28U
 #define REG_AXIS_PKT_CNT 0x2CU
 
@@ -52,12 +62,10 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(sdr3_udp_frame_t) == FRAME_BYTES, "SDR3 frame must be 4112 bytes");
 
-static inline void mmio_wr32(volatile uint32_t *base, uint32_t byte_off, uint32_t val) {
-    base[byte_off >> 2] = val;
-}
-
-static inline uint32_t mmio_rd32(volatile const uint32_t *base, uint32_t byte_off) {
-    return base[byte_off >> 2];
+static uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
 static int run_self_test(void) {
@@ -92,9 +100,7 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage:\n"
                 "  %s --self-test\n"
-                "  %s <orin_ip> <port> <num_frames> [reg_phys=0x40000000] [ring_phys=0x1e000000]\n"
-                "Note: reserve ring_phys (2 MiB @ 0x1E000000) via kernel bootarg 'mem=480M'\n"
-                "      or a Device Tree 'reserved-memory' no-map node before enabling S_AXI_HP0 DMA.\n",
+                "  %s <orin_ip> <port> <num_frames> [sdr_dev=/dev/pynq-sdr-ring] [ext_adc=0]\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -102,38 +108,65 @@ int main(int argc, char **argv) {
     const char *dst_ip     = argv[1];
     uint16_t    dst_port   = (uint16_t)strtoul(argv[2], NULL, 0);
     uint64_t    max_frames = strtoull(argv[3], NULL, 0);
-    off_t       reg_phys   = (argc > 4) ? (off_t)strtoull(argv[4], NULL, 0) : (off_t)0x40000000UL;
-    off_t       ring_phys  = (argc > 5) ? (off_t)strtoull(argv[5], NULL, 0) : (off_t)0x1E000000UL;
+    const char *sdr_dev    = (argc > 4) ? argv[4] : "/dev/pynq-sdr-ring";
+    bool        ext_adc    = (argc > 5) ? (strtoul(argv[5], NULL, 0) != 0UL) : false;
 
-    int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (mem_fd < 0) {
-        perror("open(/dev/mem)");
+    int sdr_fd = open(sdr_dev, O_RDWR | O_CLOEXEC);
+    if (sdr_fd < 0) {
+        perror("open(sdr_dev)");
         return 1;
     }
 
-    void *reg_map = mmap(NULL, 4096U, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, reg_phys);
-    if (reg_map == MAP_FAILED) {
-        perror("mmap(reg_phys)");
-        close(mem_fd);
+    struct pynq_sdr_ring_info info;
+    memset(&info, 0, sizeof(info));
+    if (ioctl(sdr_fd, PYNQ_SDR_IOC_GET_INFO, &info) < 0) {
+        perror("PYNQ_SDR_IOC_GET_INFO");
+        close(sdr_fd);
+        return 1;
+    }
+
+    struct pynq_sdr_ring_status st0;
+    memset(&st0, 0, sizeof(st0));
+    if (ioctl(sdr_fd, PYNQ_SDR_IOC_GET_STATUS, &st0) < 0) {
+        perror("PYNQ_SDR_IOC_GET_STATUS");
+        close(sdr_fd);
+        return 1;
+    }
+    uint32_t subcore_id = (st0.status_reg >> 16) & 0xFFFFU;
+    if (info.hw_id != PYNQ_SDR_RING_MAGIC_ID || subcore_id != SUBCORE_RX_DDC) {
+        fprintf(stderr, "ERROR: Unexpected bitstream hw_id=0x%08x subcore=0x%04x (expected 0x%08x / 0x%04x)\n",
+                info.hw_id, subcore_id, PYNQ_SDR_RING_MAGIC_ID, SUBCORE_RX_DDC);
+        close(sdr_fd);
         return 1;
     }
 
     size_t ring_bytes = (size_t)RING_SLOTS * SLOT_STRIDE;
-    void *ring_map = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, mem_fd, ring_phys);
+    if (ring_bytes > info.ring_size_bytes) {
+        ring_bytes = info.ring_size_bytes;
+    }
+    uint32_t active_slots = (uint32_t)(ring_bytes / SLOT_STRIDE);
+
+    void *ring_map = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, sdr_fd, 0);
     if (ring_map == MAP_FAILED) {
-        perror("mmap(ring_phys)");
-        munmap(reg_map, 4096U);
-        close(mem_fd);
+        perror("mmap(/dev/pynq-sdr-ring)");
+        close(sdr_fd);
         return 1;
     }
 
     int sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (sock < 0) {
         perror("socket");
+        munmap(ring_map, ring_bytes);
+        close(sdr_fd);
         return 1;
     }
     int sndbuf = 8 * 1024 * 1024;
     (void)setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+#ifdef IP_MTU_DISCOVER
+    /* Allow single-packet 4112B Jumbo UDP on MTU>=4140 links AND transparent fragmentation on MTU 1500 */
+    int pmtudisc = IP_PMTUDISC_DONT;
+    (void)setsockopt(sock, IPPROTO_IP, IP_MTU_DISCOVER, &pmtudisc, sizeof(pmtudisc));
+#endif
 
     struct sockaddr_in dst_addr;
     memset(&dst_addr, 0, sizeof(dst_addr));
@@ -141,39 +174,101 @@ int main(int argc, char **argv) {
     dst_addr.sin_port   = htons(dst_port);
     if (inet_pton(AF_INET, dst_ip, &dst_addr.sin_addr) != 1) {
         fprintf(stderr, "Invalid destination IP: %s\n", dst_ip);
+        close(sock);
+        munmap(ring_map, ring_bytes);
+        close(sdr_fd);
         return 1;
     }
 
-    volatile uint32_t *regs = (volatile uint32_t *)reg_map;
-    mmio_wr32(regs, REG_CTRL,       0x00000008U); /* sync_rst=1 */
-    mmio_wr32(regs, REG_CH0_INC,    0x28000000U);
-    mmio_wr32(regs, REG_CH1_INC,    0x38000000U);
-    mmio_wr32(regs, REG_CH2_INC,    0x1C000000U);
-    mmio_wr32(regs, REG_CH3_INC,    0x54000000U);
-    mmio_wr32(regs, REG_STIM_INC1,  0x38100000U);
-    mmio_wr32(regs, REG_STIM_INC2,  0x27F80000U);
-    mmio_wr32(regs, REG_THRESH_CFG, 0x000F04B0U);
-    mmio_wr32(regs, REG_RING_BASE,  (uint32_t)ring_phys);
-    mmio_wr32(regs, REG_RING_MASK,  RING_SLOTS - 1U);
-    /* stream_en=1, use_int_stim=1, noise_en=1, sync_rst=0, tone2_en=1, dma_en=1 */
-    mmio_wr32(regs, REG_CTRL,       0x00000037U);
+    /* Stop any prior DMA run and pre-clear slot headers before arming */
+    (void)ioctl(sdr_fd, PYNQ_SDR_IOC_STOP);
+    for (uint32_t s = 0; s < active_slots; s++) {
+        volatile uint32_t *hdr = (volatile uint32_t *)((uint8_t *)ring_map + (size_t)s * SLOT_STRIDE);
+        hdr[0] = 0U;
+    }
 
-    uint32_t rd_cnt        = 0;
-    uint64_t sent_tot      = 0;
-    uint64_t seq_gaps      = 0;
-    uint64_t ring_overruns = 0;
-    uint16_t exp_seq       = 0;
+    /* Configure 4xDDC NCOs, stimulus/external AD9226 mux, and L1 wake threshold */
+    if (pynq_sdr_app_wr32(sdr_fd, REG_CTRL,       0x00000008U) < 0 || /* sync_rst=1, stream_en=0 */
+        pynq_sdr_app_wr32(sdr_fd, REG_CH0_INC,    0x28000000U) < 0 || /* 10.15625 MHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_CH1_INC,    0x38000000U) < 0 || /* 14.21875 MHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_CH2_INC,    0x1C000000U) < 0 || /*  7.109375 MHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_CH3_INC,    0x54000000U) < 0 || /* 21.328125 MHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1,  0x38040000U) < 0 || /* CH1 +15.87 kHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC2,  0x27FC0000U) < 0 || /* CH0 -15.87 kHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_THRESH_CFG, 0x000F04B0U) < 0) {
+        perror("pynq_sdr_app_wr32(config)");
+        close(sock);
+        munmap(ring_map, ring_bytes);
+        close(sdr_fd);
+        return 1;
+    }
+
+    struct pynq_sdr_ring_start start_cfg = {
+        .ring_size_bytes = (uint32_t)ring_bytes,
+        .target_bursts   = IRQ_BATCH_FRAMES,
+        .rate_div        = 0U,
+        .oneshot         = 0U,
+    };
+    if (ioctl(sdr_fd, PYNQ_SDR_IOC_START, &start_cfg) < 0) {
+        perror("PYNQ_SDR_IOC_START");
+        close(sock);
+        munmap(ring_map, ring_bytes);
+        close(sdr_fd);
+        return 1;
+    }
+
+    uint32_t ctrl_run = ext_adc ? 0x00000001U  /* stream_en=1, use_int_stim=0 */
+                                : 0x00000017U; /* stream_en=1, use_int_stim=1, noise_en=1, tone2_en=1 */
+    if (pynq_sdr_app_wr32(sdr_fd, REG_CTRL, ctrl_run) < 0) {
+        perror("pynq_sdr_app_wr32(REG_CTRL run)");
+        (void)ioctl(sdr_fd, PYNQ_SDR_IOC_STOP);
+        close(sock);
+        munmap(ring_map, ring_bytes);
+        close(sdr_fd);
+        return 1;
+    }
+
+    printf("[ZYNQ-STREAMER] Started on %s (FCLK1=%" PRIu32 " Hz, ring=0x%08x+%zu KiB, PHC=/dev/ptp%d) -> %s:%u\n",
+           sdr_dev, info.fclk1_hz, info.ring_phys_base, ring_bytes / 1024U,
+           info.phc_index, dst_ip, dst_port);
+
+    uint32_t rd_cnt        = 0U;
+    uint64_t sent_tot      = 0ULL;
+    uint64_t seq_gaps      = 0ULL;
+    uint64_t ring_overruns = 0ULL;
+    uint64_t bad_ptp       = 0ULL;
+    uint16_t exp_seq       = 0U;
+    uint64_t prev_ptp_ns   = 0ULL;
+    uint64_t first_ptp_ns  = 0ULL;
     bool     seq_init      = false;
+    uint64_t t_start_ns    = mono_ns();
 
     while (sent_tot < max_frames) {
-        uint32_t hw_wr = mmio_rd32(regs, REG_DMA_WR_CNT);
+        struct pynq_sdr_ring_status st;
+        if (ioctl(sdr_fd, PYNQ_SDR_IOC_GET_STATUS, &st) < 0) {
+            perror("PYNQ_SDR_IOC_GET_STATUS");
+            break;
+        }
+        uint32_t hw_wr = st.burst_count;
         uint32_t avail = hw_wr - rd_cnt;
         if (avail == 0U) {
-            struct timespec ts = { .tv_sec = 0, .tv_nsec = 100000L };
-            nanosleep(&ts, NULL);
+            struct pollfd pfd = { .fd = sdr_fd, .events = POLLIN, .revents = 0 };
+            int prc = poll(&pfd, 1, 2000);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                perror("poll(/dev/pynq-sdr-ring)");
+                break;
+            }
+            if (prc == 0) {
+                fprintf(stderr, "ERROR: Timeout waiting for IRQ_F2P[1] frame completion (burst_count=%u)\n",
+                        hw_wr);
+                ring_overruns++;
+                break;
+            }
             continue;
         }
-        if (avail >= (RING_SLOTS - SEND_BATCH)) {
+
+        if (avail >= (active_slots - SEND_BATCH)) {
             ring_overruns++;
             rd_cnt = hw_wr - SEND_BATCH;
             avail  = SEND_BATCH;
@@ -181,23 +276,44 @@ int main(int argc, char **argv) {
         if (avail > SEND_BATCH) {
             avail = SEND_BATCH;
         }
+        if ((uint64_t)avail > (max_frames - sent_tot)) {
+            avail = (uint32_t)(max_frames - sent_tot);
+        }
+
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
         struct mmsghdr msgs[SEND_BATCH];
         struct iovec   iovs[SEND_BATCH];
         memset(msgs, 0, sizeof(msgs));
 
         for (uint32_t i = 0; i < avail; i++) {
-            uint8_t *slot_ptr = (uint8_t *)ring_map + (((rd_cnt + i) & (RING_SLOTS - 1U)) * SLOT_STRIDE);
-            const sdr3_udp_frame_t *frm = (const sdr3_udp_frame_t *)slot_ptr;
-            if (frm->magic != SDR3_MAGIC) {
-                fprintf(stderr, "Bad magic 0x%08x at frame %" PRIu32 "\n", frm->magic, rd_cnt + i);
+            uint8_t *slot_ptr = (uint8_t *)ring_map +
+                                (size_t)((rd_cnt + i) & (active_slots - 1U)) * SLOT_STRIDE;
+            sdr3_udp_frame_t hdr_copy;
+            memcpy(&hdr_copy, slot_ptr, 16U);
+
+            if (hdr_copy.magic != SDR3_MAGIC) {
+                fprintf(stderr, "ERROR: Bad magic 0x%08x at frame %" PRIu32 "\n",
+                        hdr_copy.magic, rd_cnt + i);
+                (void)ioctl(sdr_fd, PYNQ_SDR_IOC_STOP);
+                close(sock);
+                munmap(ring_map, ring_bytes);
+                close(sdr_fd);
                 return 1;
             }
-            if (seq_init && frm->seq_id != exp_seq) {
-                seq_gaps += (uint16_t)(frm->seq_id - exp_seq);
+            if (seq_init) {
+                if (hdr_copy.seq_id != exp_seq) {
+                    seq_gaps += (uint16_t)(hdr_copy.seq_id - exp_seq);
+                }
+                if (hdr_copy.ptp_timestamp_ns <= prev_ptp_ns) {
+                    bad_ptp++;
+                }
+            } else {
+                first_ptp_ns = hdr_copy.ptp_timestamp_ns;
+                seq_init     = true;
             }
-            seq_init = true;
-            exp_seq  = (uint16_t)(frm->seq_id + 1U);
+            exp_seq     = (uint16_t)(hdr_copy.seq_id + 1U);
+            prev_ptp_ns = hdr_copy.ptp_timestamp_ns;
 
             iovs[i].iov_base            = slot_ptr;
             iovs[i].iov_len             = FRAME_BYTES;
@@ -209,26 +325,42 @@ int main(int argc, char **argv) {
 
         int n = sendmmsg(sock, msgs, avail, 0);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EINTR || errno == EAGAIN || errno == ENOBUFS) {
+                continue;
+            }
             perror("sendmmsg");
-            return 1;
+            break;
         }
-        uint32_t hw_wr_post = mmio_rd32(regs, REG_DMA_WR_CNT);
-        if ((hw_wr_post - rd_cnt) > RING_SLOTS) {
-            ring_overruns++;
+
+        struct pynq_sdr_ring_status st_post;
+        if (ioctl(sdr_fd, PYNQ_SDR_IOC_GET_STATUS, &st_post) == 0) {
+            if ((st_post.burst_count - rd_cnt) > active_slots) {
+                ring_overruns++;
+            }
         }
         rd_cnt   += (uint32_t)n;
         sent_tot += (uint64_t)n;
     }
 
-    mmio_wr32(regs, REG_CTRL, 0x00000008U);
-    printf("[ZYNQ-STREAMER] Sent %" PRIu64 " frames (%" PRIu64 " bytes), seq_gaps=%" PRIu64
-           ", ring_overruns=%" PRIu64 "\n",
-           sent_tot, sent_tot * FRAME_BYTES, seq_gaps, ring_overruns);
+    uint64_t elapsed_ns = mono_ns() - t_start_ns;
+    struct pynq_sdr_ring_status st_end;
+    memset(&st_end, 0, sizeof(st_end));
+    (void)ioctl(sdr_fd, PYNQ_SDR_IOC_GET_STATUS, &st_end);
+
+    (void)pynq_sdr_app_wr32(sdr_fd, REG_CTRL, 0x00000008U);
+    (void)ioctl(sdr_fd, PYNQ_SDR_IOC_STOP);
+
+    double sec  = (double)elapsed_ns * 1e-9;
+    double mbps = (sec > 0.0) ? ((double)sent_tot * (double)FRAME_BYTES * 8.0 / (sec * 1e6)) : 0.0;
+    printf("[ZYNQ-STREAMER] Sent %" PRIu64 " frames (%" PRIu64 " bytes) in %.3f s (%.3f Mbit/s)\n"
+           "[ZYNQ-STREAMER] irq_count=%" PRIu64 ", seq_gaps=%" PRIu64 ", ring_overruns=%" PRIu64
+           ", bad_ptp=%" PRIu64 ", ptp_first=%" PRIu64 " ns, ptp_last=%" PRIu64 " ns\n",
+           sent_tot, sent_tot * FRAME_BYTES, sec, mbps,
+           (uint64_t)st_end.irq_count, seq_gaps, ring_overruns, bad_ptp,
+           first_ptp_ns, prev_ptp_ns);
 
     close(sock);
     munmap(ring_map, ring_bytes);
-    munmap(reg_map, 4096U);
-    close(mem_fd);
-    return (seq_gaps == 0U && ring_overruns == 0U) ? 0 : 1;
+    close(sdr_fd);
+    return (sent_tot == max_frames && seq_gaps == 0ULL && ring_overruns == 0ULL && bad_ptp == 0ULL) ? 0 : 1;
 }

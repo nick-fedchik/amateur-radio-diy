@@ -38,6 +38,10 @@ module tb_vna_lockin;
     reg         s_axi_rready  = 1'b0;
     wire        irq_done;
 
+    wire               unused_meas_done, unused_ovf;
+    wire        [31:0] unused_pinc, unused_gamma;
+    wire signed [47:0] unused_ir, unused_qr, unused_it, unused_qt;
+
     vna_lockin_axi_top dut (
         .clk_65m(clk_65m),
         .rst_n(rst_n),
@@ -61,7 +65,15 @@ module tb_vna_lockin;
         .s_axi_rresp(s_axi_rresp),
         .s_axi_rvalid(s_axi_rvalid),
         .s_axi_rready(s_axi_rready),
-        .irq_done(irq_done)
+        .irq_done(irq_done),
+        .meas_done_pulse(unused_meas_done),
+        .accum_ovf_mon(unused_ovf),
+        .phase_inc_mon(unused_pinc),
+        .stim_gamma_mon(unused_gamma),
+        .i_ref_mon(unused_ir),
+        .q_ref_mon(unused_qr),
+        .i_test_mon(unused_it),
+        .q_test_mon(unused_qt)
     );
 
     task axi_write(input [5:0] addr, input [31:0] data);

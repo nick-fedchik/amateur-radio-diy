@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
+`timescale 1ns / 1ps
 `default_nettype none
 
 /*
  * Top-Level Zynq-7020 (XC7Z020-1CLG400C) Wrapper for vna_lockin_axi_top (#2)
- *   - Routes PS7 FCLKCLK[0] (65 MHz target) through BUFG
- *   - Connects PS7 M_AXI_GP0 (0x4000_0000) via zynq_gp0_axilite_bridge
- *   - Exposes dual external AD9226 12-bit buses + status LEDs + IRQF2P[0]
+ *   - Routes PS7 FCLKCLK[1] (65.000 MHz ARMPLL/20) through BUFG
+ *   - Connects PS7 M_AXI_GP0 (0x4000_0000) via `pynq_sdr_ring_ctrl_bridge` ("SDR1" 0x53445231,
+ *     SUBCORE_ID16 = 0x564E "VN") so Yocto Linux 7.3.7 PREEMPT_RT `pynq-sdr-ring.ko` binds natively
+ *   - Streams 64-byte coherent VNA lock-in measurement records (8-beat 64-bit AXI3 bursts into
+ *     128-byte slots of 0x1C000000 `sdr_dma_ring`) on S_AXI_HP0 and asserts IRQF2P[1] (GIC SPI 30)
  */
 module vna_lockin_ps7_top (
     input  wire [11:0] adc_ref_d,
@@ -18,17 +21,27 @@ module vna_lockin_ps7_top (
     output wire        dac_clk_o,
     output wire  [3:0] leds
 );
-
     wire [3:0] fclk_unbuf;
     wire [3:0] fclk_resetn;
     wire       clk_65m;
 
-    BUFG u_fclk0_bufg (
-        .I(fclk_unbuf[0]),
+    BUFG u_fclk1_bufg (
+        .I(fclk_unbuf[1]),
         .O(clk_65m)
     );
 
-    wire        gp0_aresetn;
+    wire gp0_aresetn;
+    wire hp0_aresetn;
+    reg [1:0] rstn_sync = 2'b00;
+    wire raw_rstn = fclk_resetn[1] & gp0_aresetn & hp0_aresetn;
+    always @(posedge clk_65m or negedge raw_rstn) begin
+        if (!raw_rstn)
+            rstn_sync <= 2'b00;
+        else
+            rstn_sync <= {rstn_sync[0], 1'b1};
+    end
+    wire rst_n = rstn_sync[1];
+
     wire [11:0] gp0_awid;
     wire [31:0] gp0_awaddr;
     wire [3:0]  gp0_awlen;
@@ -61,13 +74,146 @@ module vna_lockin_ps7_top (
     wire        gp0_rvalid;
     wire        gp0_rready;
 
-    reg [1:0] rstn_sync = 2'b00;
-    wire raw_rstn = fclk_resetn[0] & gp0_aresetn;
-    always @(posedge clk_65m or negedge raw_rstn) begin
-        if (!raw_rstn) begin
-            rstn_sync <= 2'b00;
+    // S_AXI_HP0 64-bit DMA signals for 64-byte (8-beat) VNA measurement records
+    reg  [31:0] hp0_awaddr  = 32'h1C00_0000;
+    reg         hp0_awvalid = 1'b0;
+    wire        hp0_awready;
+    reg  [63:0] hp0_wdata   = 64'd0;
+    reg         hp0_wlast   = 1'b0;
+    reg         hp0_wvalid  = 1'b0;
+    wire        hp0_wready;
+    wire  [5:0] hp0_bid;
+    wire  [1:0] hp0_bresp;
+    wire        hp0_bvalid;
+
+    wire        dma_enable;
+    wire        dma_oneshot;
+    wire        soft_reset_pulse;
+    wire  [3:0] led_ctrl;
+    wire [31:0] safe_ring_base;
+    wire [31:0] safe_ring_mask;
+    wire [31:0] target_bursts;
+    wire [31:0] unused_rate_div;
+    wire [63:0] phc_ns;
+    wire        irq_f2p1;
+
+    wire               irq_done;
+    wire               meas_done_pulse;
+    wire               accum_ovf_mon;
+    wire        [31:0] phase_inc_mon;
+    wire        [31:0] stim_gamma_mon;
+    wire signed [47:0] i_ref_mon;
+    wire signed [47:0] q_ref_mon;
+    wire signed [47:0] i_test_mon;
+    wire signed [47:0] q_test_mon;
+
+    // 8-beat (64-byte) VNA Record S_AXI_HP0 S2MM FSM (128-byte slot stride)
+    localparam [1:0] VDMA_IDLE  = 2'd0,
+                     VDMA_WDATA = 2'd1,
+                     VDMA_WAITB = 2'd2;
+    reg  [1:0] vdma_state    = VDMA_IDLE;
+    reg  [2:0] vdma_beat     = 3'd0;
+    reg [31:0] wr_offset_reg = 32'd0;
+    reg [31:0] burst_cnt_reg = 32'd0;
+    reg [31:0] block_cnt_reg = 32'd0;
+    reg        oneshot_done  = 1'b0;
+    reg  [1:0] last_bresp_q  = 2'b00;
+    reg        dma_err_q     = 1'b0;
+    reg        ev_block_done = 1'b0;
+    reg        ev_dma_err    = 1'b0;
+    reg [63:0] rec_words [0:7];
+
+    wire [31:0] eff_target_recs = (target_bursts == 32'd0) ? 32'd1 : target_bursts;
+    wire        eff_dma_en      = dma_enable && !(dma_oneshot && oneshot_done);
+    wire        vdma_inflight   = (vdma_state != VDMA_IDLE);
+
+    always @(posedge clk_65m) begin
+        ev_block_done <= 1'b0;
+        ev_dma_err    <= 1'b0;
+
+        if (!rst_n || soft_reset_pulse) begin
+            vdma_state    <= VDMA_IDLE;
+            vdma_beat     <= 3'd0;
+            wr_offset_reg <= 32'd0;
+            burst_cnt_reg <= 32'd0;
+            block_cnt_reg <= 32'd0;
+            oneshot_done  <= 1'b0;
+            last_bresp_q  <= 2'b00;
+            dma_err_q     <= 1'b0;
+            hp0_awaddr    <= 32'h1C00_0000;
+            hp0_awvalid   <= 1'b0;
+            hp0_wdata     <= 64'd0;
+            hp0_wlast     <= 1'b0;
+            hp0_wvalid    <= 1'b0;
         end else begin
-            rstn_sync <= {rstn_sync[0], 1'b1};
+            if (!dma_enable) begin
+                block_cnt_reg <= 32'd0;
+                oneshot_done  <= 1'b0;
+            end
+
+            case (vdma_state)
+                VDMA_IDLE: begin
+                    if (eff_dma_en && meas_done_pulse) begin
+                        rec_words[0] <= {burst_cnt_reg, 32'h564E_4132};
+                        rec_words[1] <= {{29'd0, adc_test_otr, adc_ref_otr, accum_ovf_mon}, phase_inc_mon};
+                        rec_words[2] <= phc_ns;
+                        rec_words[3] <= {{16{i_ref_mon[47]}},  i_ref_mon};
+                        rec_words[4] <= {{16{q_ref_mon[47]}},  q_ref_mon};
+                        rec_words[5] <= {{16{i_test_mon[47]}}, i_test_mon};
+                        rec_words[6] <= {{16{q_test_mon[47]}}, q_test_mon};
+                        rec_words[7] <= {32'h5344_5231, stim_gamma_mon};
+
+                        hp0_awaddr  <= safe_ring_base + (wr_offset_reg & safe_ring_mask);
+                        hp0_awvalid <= 1'b1;
+                        hp0_wdata   <= {burst_cnt_reg, 32'h564E_4132};
+                        hp0_wlast   <= 1'b0;
+                        hp0_wvalid  <= 1'b1;
+                        vdma_beat   <= 3'd0;
+                        vdma_state  <= VDMA_WDATA;
+                    end
+                end
+
+                VDMA_WDATA: begin
+                    if (hp0_awvalid && hp0_awready)
+                        hp0_awvalid <= 1'b0;
+                    if (hp0_wvalid && hp0_wready) begin
+                        if (vdma_beat == 3'd7) begin
+                            hp0_wvalid <= 1'b0;
+                            hp0_wlast  <= 1'b0;
+                            vdma_state <= VDMA_WAITB;
+                        end else begin
+                            hp0_wdata <= rec_words[vdma_beat + 3'd1];
+                            hp0_wlast <= (vdma_beat == 3'd6);
+                            vdma_beat <= vdma_beat + 3'd1;
+                        end
+                    end
+                end
+
+                VDMA_WAITB: begin
+                    if (hp0_awvalid && hp0_awready)
+                        hp0_awvalid <= 1'b0;
+                    if (!hp0_awvalid && hp0_bvalid) begin
+                        last_bresp_q  <= hp0_bresp;
+                        wr_offset_reg <= (wr_offset_reg + 32'd128) & safe_ring_mask;
+                        burst_cnt_reg <= burst_cnt_reg + 32'd1;
+                        if (hp0_bresp != 2'b00) begin
+                            dma_err_q  <= 1'b1;
+                            ev_dma_err <= 1'b1;
+                        end
+                        if ((block_cnt_reg + 32'd1) >= eff_target_recs) begin
+                            block_cnt_reg <= 32'd0;
+                            ev_block_done <= 1'b1;
+                            if (dma_oneshot)
+                                oneshot_done <= 1'b1;
+                        end else begin
+                            block_cnt_reg <= block_cnt_reg + 32'd1;
+                        end
+                        vdma_state <= VDMA_IDLE;
+                    end
+                end
+
+                default: vdma_state <= VDMA_IDLE;
+            endcase
         end
     end
 
@@ -89,72 +235,88 @@ module vna_lockin_ps7_top (
     wire        axil_rvalid;
     wire        axil_rready;
 
-    zynq_gp0_axilite_bridge #(
-        .ID_WIDTH(12),
-        .AXIL_ADDR_W(6),
-        .WINDOW_4K_IDX(18'd0)
-    ) u_gp0_bridge (
-        .aclk           (clk_65m),
-        .aresetn        (rstn_sync[1]),
-        .s_axi_awid     (gp0_awid),
-        .s_axi_awaddr   (gp0_awaddr),
-        .s_axi_awlen    (gp0_awlen),
-        .s_axi_awburst  (gp0_awburst),
-        .s_axi_awvalid  (gp0_awvalid),
-        .s_axi_awready  (gp0_awready),
-        .s_axi_wdata    (gp0_wdata),
-        .s_axi_wstrb    (gp0_wstrb),
-        .s_axi_wlast    (gp0_wlast),
-        .s_axi_wvalid   (gp0_wvalid),
-        .s_axi_wready   (gp0_wready),
-        .s_axi_bid      (gp0_bid),
-        .s_axi_bresp    (gp0_bresp),
-        .s_axi_bvalid   (gp0_bvalid),
-        .s_axi_bready   (gp0_bready),
-        .s_axi_arid     (gp0_arid),
-        .s_axi_araddr   (gp0_araddr),
-        .s_axi_arlen    (gp0_arlen),
-        .s_axi_arburst  (gp0_arburst),
-        .s_axi_arvalid  (gp0_arvalid),
-        .s_axi_arready  (gp0_arready),
-        .s_axi_rid      (gp0_rid),
-        .s_axi_rdata    (gp0_rdata),
-        .s_axi_rresp    (gp0_rresp),
-        .s_axi_rlast    (gp0_rlast),
-        .s_axi_rvalid   (gp0_rvalid),
-        .s_axi_rready   (gp0_rready),
-        .m_axil_awaddr  (axil_awaddr),
-        .m_axil_awvalid (axil_awvalid),
-        .m_axil_awready (axil_awready),
-        .m_axil_wdata   (axil_wdata),
-        .m_axil_wstrb   (axil_wstrb),
-        .m_axil_wvalid  (axil_wvalid),
-        .m_axil_wready  (axil_wready),
-        .m_axil_bresp   (axil_bresp),
-        .m_axil_bvalid  (axil_bvalid),
-        .m_axil_bready  (axil_bready),
-        .m_axil_araddr  (axil_araddr),
-        .m_axil_arvalid (axil_arvalid),
-        .m_axil_arready (axil_arready),
-        .m_axil_rdata   (axil_rdata),
-        .m_axil_rresp   (axil_rresp),
-        .m_axil_rvalid  (axil_rvalid),
-        .m_axil_rready  (axil_rready)
+    pynq_sdr_ring_ctrl_bridge #(
+        .ID_WIDTH     (12),
+        .SUBCORE_ID16 (16'h564E) // "VN" = Dual-Channel Synchronous Lock-In VNA
+    ) u_sdr_ctrl (
+        .aclk               (clk_65m),
+        .aresetn            (rst_n),
+        .s_axi_awid         (gp0_awid),
+        .s_axi_awaddr       (gp0_awaddr),
+        .s_axi_awlen        (gp0_awlen),
+        .s_axi_awburst      (gp0_awburst),
+        .s_axi_awvalid      (gp0_awvalid),
+        .s_axi_awready      (gp0_awready),
+        .s_axi_wdata        (gp0_wdata),
+        .s_axi_wstrb        (gp0_wstrb),
+        .s_axi_wlast        (gp0_wlast),
+        .s_axi_wvalid       (gp0_wvalid),
+        .s_axi_wready       (gp0_wready),
+        .s_axi_bid          (gp0_bid),
+        .s_axi_bresp        (gp0_bresp),
+        .s_axi_bvalid       (gp0_bvalid),
+        .s_axi_bready       (gp0_bready),
+        .s_axi_arid         (gp0_arid),
+        .s_axi_araddr       (gp0_araddr),
+        .s_axi_arlen        (gp0_arlen),
+        .s_axi_arburst      (gp0_arburst),
+        .s_axi_arvalid      (gp0_arvalid),
+        .s_axi_arready      (gp0_arready),
+        .s_axi_rid          (gp0_rid),
+        .s_axi_rdata        (gp0_rdata),
+        .s_axi_rresp        (gp0_rresp),
+        .s_axi_rlast        (gp0_rlast),
+        .s_axi_rvalid       (gp0_rvalid),
+        .s_axi_rready       (gp0_rready),
+        .dma_enable_out     (dma_enable),
+        .dma_oneshot_out    (dma_oneshot),
+        .soft_reset_pulse   (soft_reset_pulse),
+        .led_ctrl_out       (led_ctrl),
+        .safe_ring_base_out (safe_ring_base),
+        .safe_ring_mask_out (safe_ring_mask),
+        .target_bursts_out  (target_bursts),
+        .rate_div_out       (unused_rate_div),
+        .phc_ns_out         (phc_ns),
+        .dma_inflight_in    (vdma_inflight),
+        .dma_done_in        (oneshot_done),
+        .last_bresp_in      (last_bresp_q),
+        .dma_err_in         (dma_err_q),
+        .app_status_in      ({4'd0, adc_test_otr, adc_ref_otr, accum_ovf_mon, irq_done}),
+        .wr_offset_in       (wr_offset_reg),
+        .burst_count_in     (burst_cnt_reg),
+        .ev_block_done_in   (ev_block_done),
+        .ev_dma_err_in      (ev_dma_err),
+        .irq_f2p1_out       (irq_f2p1),
+        .m_axil_awaddr      (axil_awaddr),
+        .m_axil_awvalid     (axil_awvalid),
+        .m_axil_awready     (axil_awready),
+        .m_axil_wdata       (axil_wdata),
+        .m_axil_wstrb       (axil_wstrb),
+        .m_axil_wvalid      (axil_wvalid),
+        .m_axil_wready      (axil_wready),
+        .m_axil_bresp       (axil_bresp),
+        .m_axil_bvalid      (axil_bvalid),
+        .m_axil_bready      (axil_bready),
+        .m_axil_araddr      (axil_araddr),
+        .m_axil_arvalid     (axil_arvalid),
+        .m_axil_arready     (axil_arready),
+        .m_axil_rdata       (axil_rdata),
+        .m_axil_rresp       (axil_rresp),
+        .m_axil_rvalid      (axil_rvalid),
+        .m_axil_rready      (axil_rready)
     );
 
-    wire irq_done;
     reg [25:0] hb_cnt = 26'd0;
     always @(posedge clk_65m) begin
-        if (!rstn_sync[1]) begin
+        if (!rst_n)
             hb_cnt <= 26'd0;
-        end else begin
+        else
             hb_cnt <= hb_cnt + 26'd1;
-        end
     end
 
     vna_lockin_axi_top u_vna_top (
         .clk_65m         (clk_65m),
-        .rst_n           (rstn_sync[1]),
+        .rst_n           (rst_n),
         .ext_adc_ref_ob  (adc_ref_d),
         .ext_adc_test_ob (adc_test_d),
         .dac_tx_ob       (dac_tx_ob),
@@ -175,46 +337,94 @@ module vna_lockin_ps7_top (
         .s_axi_rresp     (axil_rresp),
         .s_axi_rvalid    (axil_rvalid),
         .s_axi_rready    (axil_rready),
-        .irq_done        (irq_done)
+        .irq_done        (irq_done),
+        .meas_done_pulse (meas_done_pulse),
+        .accum_ovf_mon   (accum_ovf_mon),
+        .phase_inc_mon   (phase_inc_mon),
+        .stim_gamma_mon  (stim_gamma_mon),
+        .i_ref_mon       (i_ref_mon),
+        .q_ref_mon       (q_ref_mon),
+        .i_test_mon      (i_test_mon),
+        .q_test_mon      (q_test_mon)
     );
 
     assign adc_ref_clk_o  = clk_65m;
     assign adc_test_clk_o = clk_65m;
     assign dac_clk_o      = clk_65m;
-    assign leds = {hb_cnt[25], irq_done, adc_test_otr, adc_ref_otr};
+    assign leds           = led_ctrl ^ {hb_cnt[25], irq_f2p1, irq_done, eff_dma_en};
 
     (* keep *) PS7 ps7_i (
-        .FCLKCLK(fclk_unbuf),
-        .FCLKRESETN(fclk_resetn),
-        .MAXIGP0ARESETN(gp0_aresetn),
-        .MAXIGP0AWID(gp0_awid),
-        .MAXIGP0AWADDR(gp0_awaddr),
-        .MAXIGP0AWLEN(gp0_awlen),
-        .MAXIGP0AWBURST(gp0_awburst),
-        .MAXIGP0AWVALID(gp0_awvalid),
-        .MAXIGP0WDATA(gp0_wdata),
-        .MAXIGP0WSTRB(gp0_wstrb),
-        .MAXIGP0WLAST(gp0_wlast),
-        .MAXIGP0WVALID(gp0_wvalid),
-        .MAXIGP0BREADY(gp0_bready),
-        .MAXIGP0ARID(gp0_arid),
-        .MAXIGP0ARADDR(gp0_araddr),
-        .MAXIGP0ARLEN(gp0_arlen),
-        .MAXIGP0ARBURST(gp0_arburst),
-        .MAXIGP0ARVALID(gp0_arvalid),
-        .MAXIGP0RREADY(gp0_rready),
-        .MAXIGP0ACLK(clk_65m),
-        .MAXIGP0AWREADY(gp0_awready),
-        .MAXIGP0WREADY(gp0_wready),
-        .MAXIGP0BID(gp0_bid),
-        .MAXIGP0BRESP(gp0_bresp),
-        .MAXIGP0BVALID(gp0_bvalid),
-        .MAXIGP0ARREADY(gp0_arready),
-        .MAXIGP0RID(gp0_rid),
-        .MAXIGP0RDATA(gp0_rdata),
-        .MAXIGP0RRESP(gp0_rresp),
-        .MAXIGP0RLAST(gp0_rlast),
-        .MAXIGP0RVALID(gp0_rvalid),
+        .FCLKCLK               (fclk_unbuf),
+        .FCLKRESETN            (fclk_resetn),
+        .IRQF2P                ({18'b0, irq_f2p1, irq_done}),
+
+        .MAXIGP0ARESETN        (gp0_aresetn),
+        .MAXIGP0AWID           (gp0_awid),
+        .MAXIGP0AWADDR         (gp0_awaddr),
+        .MAXIGP0AWLEN          (gp0_awlen),
+        .MAXIGP0AWBURST        (gp0_awburst),
+        .MAXIGP0AWVALID        (gp0_awvalid),
+        .MAXIGP0WDATA          (gp0_wdata),
+        .MAXIGP0WSTRB          (gp0_wstrb),
+        .MAXIGP0WLAST          (gp0_wlast),
+        .MAXIGP0WVALID         (gp0_wvalid),
+        .MAXIGP0BREADY         (gp0_bready),
+        .MAXIGP0ARID           (gp0_arid),
+        .MAXIGP0ARADDR         (gp0_araddr),
+        .MAXIGP0ARLEN          (gp0_arlen),
+        .MAXIGP0ARBURST        (gp0_arburst),
+        .MAXIGP0ARVALID        (gp0_arvalid),
+        .MAXIGP0RREADY         (gp0_rready),
+        .MAXIGP0ACLK           (clk_65m),
+        .MAXIGP0AWREADY        (gp0_awready),
+        .MAXIGP0WREADY         (gp0_wready),
+        .MAXIGP0BID            (gp0_bid),
+        .MAXIGP0BRESP          (gp0_bresp),
+        .MAXIGP0BVALID         (gp0_bvalid),
+        .MAXIGP0ARREADY        (gp0_arready),
+        .MAXIGP0RID            (gp0_rid),
+        .MAXIGP0RDATA          (gp0_rdata),
+        .MAXIGP0RRESP          (gp0_rresp),
+        .MAXIGP0RLAST          (gp0_rlast),
+        .MAXIGP0RVALID         (gp0_rvalid),
+
+        .SAXIHP0ACLK           (clk_65m),
+        .SAXIHP0ARESETN        (hp0_aresetn),
+        .SAXIHP0ARADDR         (32'b0),
+        .SAXIHP0ARBURST        (2'b01),
+        .SAXIHP0ARCACHE        (4'b0),
+        .SAXIHP0ARID           (6'b0),
+        .SAXIHP0ARLEN          (4'b0),
+        .SAXIHP0ARLOCK         (2'b0),
+        .SAXIHP0ARPROT         (3'b0),
+        .SAXIHP0ARQOS          (4'b0),
+        .SAXIHP0ARSIZE         (2'b11),
+        .SAXIHP0ARVALID        (1'b0),
+        .SAXIHP0RREADY         (1'b1),
+        .SAXIHP0RDISSUECAP1EN  (1'b0),
+        .SAXIHP0WRISSUECAP1EN  (1'b0),
+        .SAXIHP0AWADDR         (hp0_awaddr),
+        .SAXIHP0AWBURST        (2'b01),
+        .SAXIHP0AWCACHE        (4'b0011),
+        .SAXIHP0AWID           (6'd0),
+        .SAXIHP0AWLEN          (4'd7),
+        .SAXIHP0AWLOCK         (2'b00),
+        .SAXIHP0AWPROT         (3'b000),
+        .SAXIHP0AWQOS          (4'b0000),
+        .SAXIHP0AWSIZE         (2'b11),
+        .SAXIHP0AWVALID        (hp0_awvalid),
+        .SAXIHP0AWREADY        (hp0_awready),
+        .SAXIHP0WID            (6'd0),
+        .SAXIHP0WDATA          (hp0_wdata),
+        .SAXIHP0WSTRB          (8'hFF),
+        .SAXIHP0WLAST          (hp0_wlast),
+        .SAXIHP0WVALID         (hp0_wvalid),
+        .SAXIHP0WREADY         (hp0_wready),
+        .SAXIHP0BID            (hp0_bid),
+        .SAXIHP0BRESP          (hp0_bresp),
+        .SAXIHP0BVALID         (hp0_bvalid),
+        .SAXIHP0BREADY         (1'b1),
+
         .DDRARB(4'b0),
         .DMA0ACLK(1'b0),
         .DMA0DAREADY(1'b0),
@@ -309,7 +519,6 @@ module vna_lockin_ps7_top (
         .FTMTF2PDEBUG(32'b0),
         .FTMTF2PTRIG(4'b0),
         .FTMTP2FTRIGACK(4'b0),
-        .IRQF2P({19'b0, irq_done}),
         .MAXIGP1ACLK(1'b0),
         .MAXIGP1ARREADY(1'b0),
         .MAXIGP1AWREADY(1'b0),
@@ -408,36 +617,6 @@ module vna_lockin_ps7_top (
         .SAXIGP1WLAST(1'b0),
         .SAXIGP1WSTRB(4'b0),
         .SAXIGP1WVALID(1'b0),
-        .SAXIHP0ACLK(1'b0),
-        .SAXIHP0ARADDR(32'b0),
-        .SAXIHP0ARBURST(2'b0),
-        .SAXIHP0ARCACHE(4'b0),
-        .SAXIHP0ARID(6'b0),
-        .SAXIHP0ARLEN(4'b0),
-        .SAXIHP0ARLOCK(2'b0),
-        .SAXIHP0ARPROT(3'b0),
-        .SAXIHP0ARQOS(4'b0),
-        .SAXIHP0ARSIZE(2'b0),
-        .SAXIHP0ARVALID(1'b0),
-        .SAXIHP0AWADDR(32'b0),
-        .SAXIHP0AWBURST(2'b0),
-        .SAXIHP0AWCACHE(4'b0),
-        .SAXIHP0AWID(6'b0),
-        .SAXIHP0AWLEN(4'b0),
-        .SAXIHP0AWLOCK(2'b0),
-        .SAXIHP0AWPROT(3'b0),
-        .SAXIHP0AWQOS(4'b0),
-        .SAXIHP0AWSIZE(2'b0),
-        .SAXIHP0AWVALID(1'b0),
-        .SAXIHP0BREADY(1'b0),
-        .SAXIHP0RDISSUECAP1EN(1'b0),
-        .SAXIHP0RREADY(1'b0),
-        .SAXIHP0WDATA(64'b0),
-        .SAXIHP0WID(6'b0),
-        .SAXIHP0WLAST(1'b0),
-        .SAXIHP0WRISSUECAP1EN(1'b0),
-        .SAXIHP0WSTRB(8'b0),
-        .SAXIHP0WVALID(1'b0),
         .SAXIHP1ACLK(1'b0),
         .SAXIHP1ARADDR(32'b0),
         .SAXIHP1ARBURST(2'b0),
@@ -530,7 +709,8 @@ module vna_lockin_ps7_top (
         .SAXIHP3WVALID(1'b0)
     );
 
-    wire _unused_ps7 = &{1'b0, fclk_unbuf[3:1], fclk_resetn[3:1]};
+    wire _unused_ps7 = &{1'b0, fclk_unbuf[3:2], fclk_unbuf[0], fclk_resetn[3:2], fclk_resetn[0],
+                         hp0_bid, unused_rate_div};
 
 endmodule
 

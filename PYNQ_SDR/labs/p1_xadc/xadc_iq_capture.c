@@ -2,19 +2,21 @@
  * SPDX-License-Identifier: MIT
  *
  * Zynq-7020 XADC Dual-SAR Quadrature Capture & Self-Test Utility (#5)
- *   - Configures Xilinx 7-Series XADC (UG480) on VAUX1 (ChipKit A0) + VAUX9 (ChipKit A1)
- *     in either Continuous Sequencer mode (SEQ=0b0010, 1.0 us inter-channel MUX skew)
- *     or Simultaneous Selection mode (SEQ=0b0100, Dual-SAR < 50 ps aperture skew) via /dev/mem
- *     AXI-XADC / PS-XADC register window, or reads 12-bit raw frames from /dev/iio:device0.
+ *   - Captures Xilinx 7-Series XADC (UG480) on VAUX1 (ChipKit A0) + VAUX9 (ChipKit A1)
+ *     via Linux IIO sysfs (`/sys/bus/iio/devices/iio:device0`, `CONFIG_IO_STRICT_DEVMEM=y`
+ *     compliant, zero `/dev/mem`) with Bank 35 RIOB33 analog pass-transistors enabled in
+ *     frames `0x24a6`/`0x24a7`.
  *   - Includes deterministic `--self-test` mode generating quantized 12-bit SAR CSV captures
  *     at 500 kSPS/pair across 2/5/10/20 kHz to validate the IRR(f) analysis pipeline offline.
  */
 
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,7 +25,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,17 +56,6 @@ static uint64_t xadc_monotonic_ns(void) {
 
 typedef uint32_t (*xadc_reg_read_fn)(void *ctx, uint32_t offset);
 typedef void (*xadc_ipisr_clear_fn)(void *ctx, uint32_t mask);
-
-static uint32_t mmio_reg_read(void *ctx, uint32_t offset) {
-    volatile uint32_t *regs = (volatile uint32_t *)ctx;
-    return regs[offset / 4u];
-}
-
-static void mmio_ipisr_toggle_clear(void *ctx, uint32_t mask) {
-    volatile uint32_t *regs = (volatile uint32_t *)ctx;
-    /* Only called when (IPISR & mask) != 0, so Toggle-On-Write strictly clears 1 -> 0 */
-    regs[AXI_XADC_IPISR_OFFSET / 4u] = mask;
-}
 
 static int poll_coherent_xadc_pairs(void *io_ctx,
                                     xadc_reg_read_fn read_fn,
@@ -249,19 +239,90 @@ static int write_synthetic_capture(const char *csv_path,
     return 0;
 }
 
-static int capture_mmio_xadc(uintptr_t phys_base,
-                             bool simultaneous,
-                             size_t num_pairs,
-                             const char *csv_path) {
-    int fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (fd < 0) {
-        fprintf(stderr, "ERROR: open(/dev/mem): %s\n", strerror(errno));
+static int find_iio_vaux_attr(const char *iio_sysfs_dir,
+                              const char *suffix,
+                              char *out_path,
+                              size_t out_sz) {
+    DIR *d = opendir(iio_sysfs_dir);
+    if (!d) {
+        return -1;
+    }
+    size_t sfx_len = strlen(suffix);
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nlen = strlen(de->d_name);
+        if (nlen > sfx_len &&
+            strncmp(de->d_name, "in_voltage", 10u) == 0 &&
+            strcmp(de->d_name + nlen - sfx_len, suffix) == 0) {
+            int w = snprintf(out_path, out_sz, "%s/%s", iio_sysfs_dir, de->d_name);
+            closedir(d);
+            return (w > 0 && (size_t)w < out_sz) ? 0 : -1;
+        }
+    }
+    closedir(d);
+    return -1;
+}
+
+static int pread_u12(int fd, uint16_t *out_val) {
+    char buf[32];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1u, 0);
+    if (n <= 0) {
+        return -1;
+    }
+    buf[n] = '\0';
+    char *endp = NULL;
+    long v = strtol(buf, &endp, 10);
+    if (endp == buf || v < 0L || v > 4095L) {
+        return -1;
+    }
+    *out_val = (uint16_t)v;
+    return 0;
+}
+
+static double read_sysfs_double(const char *dir, const char *attr, double fallback) {
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/%s", dir, attr) <= 0) {
+        return fallback;
+    }
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return fallback;
+    }
+    double val = fallback;
+    if (fscanf(fp, "%lf", &val) != 1) {
+        val = fallback;
+    }
+    fclose(fp);
+    return val;
+}
+
+/*
+ * Linux IIO capture (`CONFIG_IO_STRICT_DEVMEM=y` compliant, zero `/dev/mem`):
+ * Discovers `in_voltage*_vaux1_raw` (ChipKit A0) and `in_voltage*_vaux9_raw` (ChipKit A1)
+ * on Yocto Linux 7.3.7 PREEMPT_RT (`xlnx,zynq-xadc-1.00.a` or `xlnx,axi-xadc-1.00.a` with
+ * Bank 35 RIOB33 analog pass-transistors enabled in frames 0x24a6/0x24a7).
+ */
+static int capture_iio_xadc(const char *iio_sysfs_dir,
+                            size_t num_pairs,
+                            const char *csv_path) {
+    if (num_pairs == 0u) {
+        fprintf(stderr, "ERROR: num_pairs must be >= 1\n");
         return 1;
     }
-    void *map = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)phys_base);
-    if (map == MAP_FAILED) {
-        fprintf(stderr, "ERROR: mmap(0x%jx): %s\n", (uintmax_t)phys_base, strerror(errno));
-        close(fd);
+    char vaux1_path[PATH_MAX];
+    char vaux9_path[PATH_MAX];
+    if (find_iio_vaux_attr(iio_sysfs_dir, "_vaux1_raw", vaux1_path, sizeof(vaux1_path)) < 0 ||
+        find_iio_vaux_attr(iio_sysfs_dir, "_vaux9_raw", vaux9_path, sizeof(vaux9_path)) < 0) {
+        fprintf(stderr, "ERROR: Could not locate VAUX1/VAUX9 IIO channels under %s\n", iio_sysfs_dir);
+        return 1;
+    }
+
+    int fd_i = open(vaux1_path, O_RDONLY | O_CLOEXEC);
+    int fd_q = open(vaux9_path, O_RDONLY | O_CLOEXEC);
+    if (fd_i < 0 || fd_q < 0) {
+        fprintf(stderr, "ERROR: open(%s / %s): %s\n", vaux1_path, vaux9_path, strerror(errno));
+        if (fd_i >= 0) close(fd_i);
+        if (fd_q >= 0) close(fd_q);
         return 1;
     }
 
@@ -272,44 +333,64 @@ static int capture_mmio_xadc(uintptr_t phys_base,
         free(buf_t);
         free(buf_i);
         free(buf_q);
-        munmap(map, 4096u);
-        close(fd);
+        close(fd_i);
+        close(fd_q);
         return 1;
     }
 
-    volatile uint32_t *regs = (volatile uint32_t *)map;
-    /* Safe sequence per UG480: enter Default Mode (0), program SEQ1 mask, then enable mode */
-    regs[AXI_XADC_CFG1_OFFSET / 4u] = 0x0000u;
-    regs[AXI_XADC_SEQ0_OFFSET / 4u] = 0x0000u;
-    regs[AXI_XADC_SEQ1_OFFSET / 4u] = simultaneous ? UG480_SIM_PAIR1_MASK : UG480_SEQ_BOTH_MASK;
-    regs[AXI_XADC_CFG0_OFFSET / 4u] = 0x0000u; /* Unipolar 0..1.0 V, no averaging */
-    regs[AXI_XADC_CFG1_OFFSET / 4u] = simultaneous ? UG480_SEQ_SIMULTANEOUS : UG480_SEQ_CONT_PASS;
+    double scale_mv = read_sysfs_double(iio_sysfs_dir, "in_voltage_scale", 0.244140625);
+    double fs_hz    = read_sysfs_double(iio_sysfs_dir, "sampling_frequency", 961538.0);
+    double t_raw    = read_sysfs_double(iio_sysfs_dir, "in_temp0_raw", 0.0);
+    double t_off    = read_sysfs_double(iio_sysfs_dir, "in_temp0_offset", -2219.0);
+    double t_scl    = read_sysfs_double(iio_sysfs_dir, "in_temp0_scale", 123.040771484);
+    double die_c    = (t_raw + t_off) * t_scl / 1000.0;
 
-    if (poll_coherent_xadc_pairs((void *)(uintptr_t)regs, mmio_reg_read, mmio_ipisr_toggle_clear,
-                                 num_pairs, buf_t, buf_i, buf_q) != 0) {
-        free(buf_t);
-        free(buf_i);
-        free(buf_q);
-        munmap(map, 4096u);
-        close(fd);
-        return 1;
+    uint64_t t0_ns = xadc_monotonic_ns();
+    for (size_t n = 0; n < num_pairs; ++n) {
+        uint16_t ci = 0u, cq = 0u;
+        uint64_t ts = xadc_monotonic_ns();
+        if (pread_u12(fd_i, &ci) < 0 || pread_u12(fd_q, &cq) < 0) {
+            fprintf(stderr, "ERROR: pread(VAUX1/VAUX9) failed at sample %zu\n", n);
+            free(buf_t);
+            free(buf_i);
+            free(buf_q);
+            close(fd_i);
+            close(fd_q);
+            return 1;
+        }
+        buf_t[n] = ts - t0_ns;
+        buf_i[n] = ci;
+        buf_q[n] = cq;
     }
-
-    munmap(map, 4096u);
-    close(fd);
+    uint64_t dt_ns = xadc_monotonic_ns() - t0_ns;
+    close(fd_i);
+    close(fd_q);
 
     FILE *fp = fopen(csv_path, "w");
     if (!fp) {
+        fprintf(stderr, "ERROR: fopen(%s): %s\n", csv_path, strerror(errno));
         free(buf_t);
         free(buf_i);
         free(buf_q);
         return 1;
     }
     fprintf(fp, "sample_idx,t_ns,raw_i12,raw_q12\n");
+    double sum_i = 0.0, sum_q = 0.0;
     for (size_t n = 0; n < num_pairs; ++n) {
         fprintf(fp, "%zu,%" PRIu64 ",%" PRIu16 ",%" PRIu16 "\n", n, buf_t[n], buf_i[n], buf_q[n]);
+        sum_i += (double)buf_i[n];
+        sum_q += (double)buf_q[n];
     }
     fclose(fp);
+
+    double mean_i_mv = (sum_i / (double)num_pairs) * scale_mv;
+    double mean_q_mv = (sum_q / (double)num_pairs) * scale_mv;
+    double eff_sps   = (dt_ns > 0ULL) ? ((double)num_pairs * 1.0e9 / (double)dt_ns) : 0.0;
+    printf("[XADC-IIO] Captured %zu VAUX1/VAUX9 pairs via %s -> %s\n"
+           "[XADC-IIO] ADC fs=%.0f Hz, sysfs pair rate=%.1f SPS, die_temp=%.2f C, "
+           "mean(VAUX1)=%.2f mV, mean(VAUX9)=%.2f mV\n",
+           num_pairs, iio_sysfs_dir, csv_path, fs_hz, eff_sps, die_c, mean_i_mv, mean_q_mv);
+
     free(buf_t);
     free(buf_i);
     free(buf_q);
@@ -335,17 +416,17 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (argc == 5 && strcmp(argv[1], "--mmio") == 0) {
-        uintptr_t   base = (uintptr_t)strtoull(argv[2], NULL, 0);
-        bool        sim  = (strcmp(argv[3], "simultaneous") == 0);
-        const char *out  = argv[4];
-        return capture_mmio_xadc(base, sim, 16384u, out);
+    if (argc >= 3 && strcmp(argv[1], "--iio") == 0) {
+        const char *out_csv = argv[2];
+        size_t      npairs  = (argc > 3) ? (size_t)strtoull(argv[3], NULL, 0) : 4096u;
+        const char *iio_dir = (argc > 4) ? argv[4] : "/sys/bus/iio/devices/iio:device0";
+        return capture_iio_xadc(iio_dir, npairs, out_csv);
     }
 
     fprintf(stderr,
             "Usage:\n"
             "  %s --self-test [seq_csv] [sim_csv] [freq_hz]\n"
-            "  %s --mmio <axi_xadc_phys_hex> <sequencer|simultaneous> <out.csv>\n",
+            "  %s --iio <out.csv> [num_pairs=4096] [iio_sysfs=/sys/bus/iio/devices/iio:device0]\n",
             argv[0], argv[0]);
     return 2;
 }

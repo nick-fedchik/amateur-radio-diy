@@ -1,0 +1,89 @@
+================================================================================
+Live Silicon Verification Report — Digilent PYNQ-Z1 (Zynq-7020 xc7z020clg400-1)
+Target OS     : Custom Yocto Linux 7.3.7 #1 SMP PREEMPT_RT (armv7l, 36 MiB C-only rootfs, 0 python3)
+Security/ABI  : CONFIG_IO_STRICT_DEVMEM=y (zero /dev/mem), /dev/pynq-sdr-ring ('SDR1' 0x53445231),
+                32 MiB no-map DDR3 ring @ 0x1c000000 (64-bit S_AXI_HP0 / AFI0), FCLK1 = 65.000 MHz,
+                /dev/ptp0 Q5.27 IEEE-1588 PHC, IRQ_F2P[1] poll(POLLIN), Bank 35 XADC VAUX1/VAUX9 IIO
+Board Under Test : pynq1 (192.168.68.81) -> GPU Host Workstation (192.168.68.57, CUDA Zero-Copy)
+================================================================================
+
+1. Issue #5 — Live Bank 35 XADC VAUX1 (A0) / VAUX9 (A1) Linux IIO Capture (`xadc_iq_capture`)
+---------------------------------------------------------------------------------------------
+Command on pynq1:
+  /tmp/xadc_iq_capture --iio /tmp/xadc_live_pynq1.csv 4096
+  iio_attr -u ip:127.0.0.1 -c xadc
+
+Verbatim Output:
+  [XADC-IIO] Captured 4096 VAUX1/VAUX9 pairs via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_live_pynq1.csv
+  [XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=8935.4 SPS, die_temp=41.22 C, mean(VAUX1)=0.00 mV, mean(VAUX9)=6.25 mV
+  dev 'xadc', channel 'voltage10', id 'vaux1'  (input), found 3 channel-specific attributes
+  dev 'xadc', channel 'voltage18', id 'vaux9'  (input), found 3 channel-specific attributes
+  dev 'xadc', channel 'voltage14', id 'vaux5'  (input), found 3 channel-specific attributes
+  dev 'xadc', channel 'voltage22', id 'vaux13' (input), found 3 channel-specific attributes
+  dev 'xadc', channel 'voltage15', id 'vaux6'  (input), found 3 channel-specific attributes
+  dev 'xadc', channel 'voltage24', id 'vaux15' (input), found 3 channel-specific attributes
+
+Note: External quadrature audio tone generator on A0/A1 remains required for the empirical
+IRR(f) curve measurement across 2..20 kHz, while digital isolation + Bank 35 RIOB33 analog
+pass-gates (`0x24a6`/`0x24a7`) + Linux IIO capture under `CONFIG_IO_STRICT_DEVMEM=y` are verified on silicon.
+
+2. Issue #2 — Live Zynq-7020 VNA 48-Bit Lock-In Silicon Verification (`vna_lockin.bin` + `vna_hw_verify`)
+---------------------------------------------------------------------------------------------------------
+Bitstream : vna_lockin.bin (SHA256: a006b58aecceb1461897358b5094198ddfb89fda1d7a579ac7b4debb4d390bcc)
+dmesg     :
+  fpga_manager fpga0: writing pynq-z1-sdr.bin to Xilinx Zynq FPGA Manager
+  pynq-sdr-ring 40000000.sdr-ring: probed OpenXC7 SDR ring ('SDR1', FCLK1=65000000 Hz, ring=0x1c000000+0x02000000, AFI0=64-bit, ptp0, irq=51)
+
+Verbatim Output (`vna_hw_verify --sdr-dev /dev/pynq-sdr-ring`):
+  [XADC-IIO] Captured 256 VAUX1/VAUX9 pairs via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_on_vna_bit.csv
+  [XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=10362.6 SPS, die_temp=41.34 C, mean(VAUX1)=0.00 mV, mean(VAUX9)=6.27 mV
+  [HW-VNA] Connected to /dev/pynq-sdr-ring (FCLK1=65000000 Hz, CORE_ID=0x564e4132 'VNA2', PHC=/dev/ptp0)
+  [HW-VNA] Sample vector (1.015625 MHz, +30 deg, phc=1796712631631238487 ns):
+           HW == REF: I_ref=25742798592 Q_ref=0 I_test=17834613014 Q_test=10297555160
+  [HW-VNA] Bit-exact match across 28/28 silicon vectors (AXI-Lite + S_AXI_HP0 DMA + IRQ_F2P[1]): PASS
+  [HW-VNA] Max recovered |Gamma| error = 0.0010 dB (< 0.1 dB), max phase error = 0.0039 deg (< 0.5 deg)
+
+3. Issue #1 & #4 — Live Zynq-7020 4xDDC + S_AXI_HP0 DMA -> GbE UDP -> CUDA Zero-Copy cuFFT + 2D CA-CFAR
+--------------------------------------------------------------------------------------------------------
+Bitstream : rx_ddc_udp.bin (SHA256: dd03822ffb2a4247883fb336a5346aba3c551838dab86599e9d3772f3e82b385)
+
+Verbatim PYNQ-Z1 Sender Output (`zynq_rx_ddc_streamer 192.168.68.57 5004 20000`):
+  [XADC-IIO] Captured 256 VAUX1/VAUX9 pairs via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_on_ddc_bit.csv
+  [XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=8437.7 SPS, die_temp=42.45 C, mean(VAUX1)=0.01 mV, mean(VAUX9)=6.27 mV
+  [ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.57:5004
+  [ZYNQ-STREAMER] Sent 20000 frames (82240000 bytes) in 20.161 s (32.633 Mbit/s)
+  [ZYNQ-STREAMER] irq_count=2500, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796712683409809811 ns, ptp_last=1796712703573724641 ns
+
+  Mean inter-frame PHC delta = (1796712703573724641 - 1796712683409809811) / 19999 = 1,008,246.1538 ns
+  Exact theoretical 65,536-clock period at 65.000 MHz = 65536 / 65e6 = 1,008,246.1538 ns (0.0 ns drift).
+
+Verbatim CUDA GPU Receiver Output (`orin_pipeline_bench --port 5004 --stream-seconds 20.5`):
+  === Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+    Valid SDR3 frames : 20000 (processed on GPU: 20000)
+    Lost UDP frames   : 0 | Ring overruns: 0
+    Malformed frames  : 0
+    L1 wake frames    : 20000 | CFAR hit frames: 19986
+    Stage Latencies (ms) [p50 / p99 / p99.9]:
+      Window + cuFFT  : 0.0153 / 0.0625 / 0.1301 ms
+      2D CA-CFAR SAT  : 0.1157 / 0.1280 / 0.1393 ms
+      Total GPU exec  : 0.1310 / 0.1853 / 0.2683 ms
+      Host RX->GPIO   : 0.3308 / 1.0058 / 1.8387 ms (frame budget <= 1.6400 ms)
+      2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+  [STREAM] PASS (0 lost packets, 0 ring overruns)
+
+4. Post-Test Stock Firmware Restoration & OS Self-Test on pynq1 (`192.168.68.81`)
+---------------------------------------------------------------------------------
+  /lib/firmware/pynq-z1-sdr.bin SHA256: bfa993bd6f5f2603e76af2cc65845e651aabaa5534aa395e62c6e09089317bc1
+  pynq-sdr-check:
+    SDR hw_id / FCLK1  : 0x53445231 ('SDR1'), FCLK1=65000000 Hz
+    SDR ring / AFI0    : phys=0x1C000000 size=32 MiB, AFI0_RD=0x0 AFI0_WR=0xF00 (64-bit=yes), ptp0
+    Measured FCLK1/PHC : +6517573 clks in 0.1003 s -> 64.99 MHz, PHC +100270354 ns (/dev/ptp0 ok)
+    PHC adjfine +100ppm: addend=0x7B16D7D3 (delta=+206488, expected +206488)
+    S_AXI_HP0 DMA IRQ  : bursts=48, wr_offset=2048 B, status=0x2, irq_count=1, poll=POLLIN
+    S_AXI_HP0 mmap data: 512/512 64-bit IQ words (incl. wraparound) bit-exact!
+    XADC VAUX A0/A1    : vaux1_raw=0 (A0~0.0 mV), vaux9_raw=24 (A1~19.5 mV)
+    PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!
+
+  (Note on mV scale: `xadc_iq_capture` reports die-pin voltage via IIO `in_voltage_scale = 0.24414 mV/LSB`
+   [1.0 V XADC full scale -> 24 LSB = 5.86 mV], whereas OS `pynq-sdr-check` multiplies by the PYNQ-Z1
+   Arduino header's 3.32:1 resistive divider [3.32 V header full scale -> 24 LSB = 19.5 mV at pin A1].)

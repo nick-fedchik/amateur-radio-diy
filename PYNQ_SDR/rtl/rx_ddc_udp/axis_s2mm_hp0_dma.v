@@ -9,8 +9,11 @@ module axis_s2mm_hp0_dma (
     input  wire        rst_n,
     input  wire        dma_en,
     input  wire [31:0] ring_base_addr, // Must be 8192-byte aligned (bits [12:0] == 0)
-    input  wire  [7:0] ring_slot_mask, // e.g. 8'hFF for 256 slots (2 MiB ring)
+    input  wire [11:0] ring_slot_mask, // Up to 12'hFFF for 4096 slots * 8192 B = 32 MiB ring
     output reg  [31:0] wr_frame_cnt,   // Monotonic count of completed frames in DDR3
+    output wire [31:0] wr_byte_offset, // Current byte offset inside sdr_dma_ring
+    output wire        dma_inflight,   // High while AXI burst or partial frame is active
+    output reg   [1:0] last_bresp,     // Most recent S_AXI_HP0 BRESP
     output reg         frame_irq_pulse,
     output reg         axi_bresp_err,  // Sticky AXI write response error indicator
 
@@ -69,9 +72,13 @@ module axis_s2mm_hp0_dma (
     reg        pkt_end_pending;
     reg [12:0] byte_in_slot;
     reg        need_tlast_sync;
+    reg [11:0] quiesce_idle_cnt;
 
-    wire [7:0]  slot_idx  = wr_frame_cnt[7:0] & ring_slot_mask;
-    wire [31:0] slot_base = {ring_base_addr[31:13], 13'd0} + {11'd0, slot_idx, 13'd0};
+    wire [11:0] slot_idx  = wr_frame_cnt[11:0] & ring_slot_mask;
+    wire [31:0] slot_base = {ring_base_addr[31:13], 13'd0} + {7'd0, slot_idx, 13'd0};
+
+    assign wr_byte_offset = {7'd0, slot_idx, 13'd0} + {19'd0, byte_in_slot};
+    assign dma_inflight   = (state != ST_COLLECT) || (byte_in_slot != 13'd0) || (sub_cnt != 2'd0);
 
     // Accept stream words in ST_COLLECT when dma_en=1 OR while finishing an already-started frame
     wire active_collect = (state == ST_COLLECT) && (dma_en || (byte_in_slot != 13'd0) || (sub_cnt != 2'd0));
@@ -81,33 +88,47 @@ module axis_s2mm_hp0_dma (
 
     always @(posedge clk) begin
         if (!rst_n) begin
-            state           <= ST_COLLECT;
-            sub_cnt         <= 2'd0;
-            w0              <= 32'd0;
-            w1              <= 32'd0;
-            w2              <= 32'd0;
-            beat1           <= 64'd0;
-            pkt_end_pending <= 1'b0;
-            byte_in_slot    <= 13'd0;
-            need_tlast_sync <= 1'b0;
-            wr_frame_cnt    <= 32'd0;
-            frame_irq_pulse <= 1'b0;
-            axi_bresp_err   <= 1'b0;
-            m_axi_awaddr    <= 32'd0;
-            m_axi_awvalid   <= 1'b0;
-            m_axi_wdata     <= 64'd0;
-            m_axi_wlast     <= 1'b0;
-            m_axi_wvalid    <= 1'b0;
+            state            <= ST_COLLECT;
+            sub_cnt          <= 2'd0;
+            w0               <= 32'd0;
+            w1               <= 32'd0;
+            w2               <= 32'd0;
+            beat1            <= 64'd0;
+            pkt_end_pending  <= 1'b0;
+            byte_in_slot     <= 13'd0;
+            need_tlast_sync  <= 1'b0;
+            quiesce_idle_cnt <= 12'd0;
+            wr_frame_cnt     <= 32'd0;
+            last_bresp       <= 2'b00;
+            frame_irq_pulse  <= 1'b0;
+            axi_bresp_err    <= 1'b0;
+            m_axi_awaddr     <= 32'd0;
+            m_axi_awvalid    <= 1'b0;
+            m_axi_wdata      <= 64'd0;
+            m_axi_wlast      <= 1'b0;
+            m_axi_wvalid     <= 1'b0;
         end else begin
             frame_irq_pulse <= 1'b0;
 
             case (state)
                 ST_COLLECT: begin
                     if (!dma_en && (byte_in_slot == 13'd0) && (sub_cnt == 2'd0)) begin
+                        quiesce_idle_cnt <= 12'd0;
                         // Idle between frames while DMA disabled; if stream is active, resync on next TLAST
                         if (s_axis_tvalid)
                             need_tlast_sync <= 1'b1;
+                    end else if (!dma_en && !s_axis_tvalid) begin
+                        // Stream stopped mid-frame while quiescing DMA: abort partial slot cleanly after ~31.5 us
+                        if (quiesce_idle_cnt == 12'h7FF) begin
+                            byte_in_slot     <= 13'd0;
+                            sub_cnt          <= 2'd0;
+                            need_tlast_sync  <= 1'b1;
+                            quiesce_idle_cnt <= 12'd0;
+                        end else begin
+                            quiesce_idle_cnt <= quiesce_idle_cnt + 12'd1;
+                        end
                     end else if (active_collect && s_axis_tvalid) begin
+                        quiesce_idle_cnt <= 12'd0;
                         if (need_tlast_sync) begin
                             if (s_axis_tlast) begin
                                 need_tlast_sync <= 1'b0;
@@ -176,6 +197,7 @@ module axis_s2mm_hp0_dma (
                         m_axi_awvalid <= 1'b0;
 
                     if (!m_axi_awvalid && m_axi_bvalid) begin
+                        last_bresp <= m_axi_bresp;
                         if (m_axi_bresp != 2'b00)
                             axi_bresp_err <= 1'b1;
                         if (pkt_end_pending) begin

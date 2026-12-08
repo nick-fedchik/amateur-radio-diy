@@ -5,7 +5,7 @@ set_property -dict { PACKAGE_PIN P14 IOSTANDARD LVCMOS33 } [get_ports {leds[1]}]
 set_property -dict { PACKAGE_PIN N16 IOSTANDARD LVCMOS33 } [get_ports {leds[2]}]
 set_property -dict { PACKAGE_PIN M14 IOSTANDARD LVCMOS33 } [get_ports {leds[3]}]
 
-# Channel 1 (Reference AD9226 D[11:0] + OTR) on ChipKIT Digital Low D2..D13 + A0
+# Channel 1 (Reference AD9226 D[11:0] + OTR) on ChipKIT Digital Low D2..D13 + CK_IO39 (Y8; A0..A5 left isolated for XADC!)
 set_property -dict { PACKAGE_PIN U13 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[0]}]
 set_property -dict { PACKAGE_PIN V13 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[1]}]
 set_property -dict { PACKAGE_PIN V15 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[2]}]
@@ -18,9 +18,9 @@ set_property -dict { PACKAGE_PIN T16 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d
 set_property -dict { PACKAGE_PIN R17 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[9]}]
 set_property -dict { PACKAGE_PIN P18 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[10]}]
 set_property -dict { PACKAGE_PIN N17 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_d[11]}]
-set_property -dict { PACKAGE_PIN Y11 IOSTANDARD LVCMOS33 } [get_ports {adc_ref_otr}]
+set_property -dict { PACKAGE_PIN Y8  IOSTANDARD LVCMOS33 } [get_ports {adc_ref_otr}]
 
-# Channel 2 (Test/Reflected AD9226 D[11:0] + OTR) on ChipKIT Digital High IO26..IO37 + A1
+# Channel 2 (Test/Reflected AD9226 D[11:0] + OTR) on ChipKIT Digital High IO26..IO37 + CK_IO40
 set_property -dict { PACKAGE_PIN U5  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[0]}]
 set_property -dict { PACKAGE_PIN V5  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[1]}]
 set_property -dict { PACKAGE_PIN V6  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[2]}]
@@ -33,7 +33,7 @@ set_property -dict { PACKAGE_PIN W10 IOSTANDARD LVCMOS33 } [get_ports {adc_test_
 set_property -dict { PACKAGE_PIN W6  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[9]}]
 set_property -dict { PACKAGE_PIN Y6  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[10]}]
 set_property -dict { PACKAGE_PIN Y7  IOSTANDARD LVCMOS33 } [get_ports {adc_test_d[11]}]
-set_property -dict { PACKAGE_PIN Y12 IOSTANDARD LVCMOS33 } [get_ports {adc_test_otr}]
+set_property -dict { PACKAGE_PIN W9  IOSTANDARD LVCMOS33 } [get_ports {adc_test_otr}]
 
 # 8-bit AD9708 TX DAC Excitation Output on PMOD JA[7:0]
 set_property -dict { PACKAGE_PIN Y18 IOSTANDARD LVCMOS33 } [get_ports {dac_tx_ob[0]}]

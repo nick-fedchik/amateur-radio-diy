@@ -1,36 +1,37 @@
 ================================================================================
 OpenXC7 Synthesis, Place-and-Route & Timing Report — rx_ddc_udp_ps7_top (#1)
 Target Device : Xilinx Zynq-7020 (xc7z020clg400-1, Digilent PYNQ-Z1)
-Target Clock  : clk_65m = 65.00 MHz (period = 15.385 ns)
-Toolchain     : Yosys 0.52 (synth_xilinx -flatten -arch xc7) + nextpnr-xilinx (OpenXC7 2026-09-24)
+Target Clock  : FCLKCLK[1] = clk_65m = 65.00 MHz (period = 15.385 ns, ARMPLL / 20)
+Toolchain     : Yosys 0.52 (synth_xilinx -flatten -abc9 -arch xc7) + nextpnr-xilinx + enable_xadc_vaux_frames.py
+Kernel ABI    : Linux 7.3.7 PREEMPT_RT (CONFIG_IO_STRICT_DEVMEM=y, /dev/pynq-sdr-ring 'SDR1' + /dev/ptp0 Q5.27)
 ================================================================================
 
 1. Resource Utilization (`xc7z020clg400-1`, verbatim `nextpnr-xilinx`)
 ----------------------------------------------------------------------
 Info: Device utilisation:
-Info: 	          SLICE_LUTX: 18264/106400    17%
-Info: 	           SLICE_FFX: 13355/106400    12%
-Info: 	              CARRY4:  1225/13300     9%
+Info: 	          SLICE_LUTX: 16924/106400    15%
+Info: 	           SLICE_FFX: 13546/106400    12%
+Info: 	              CARRY4:  1218/13300     9%
 Info: 	            RAMB18E1:     5/  280     1%  [4x DDC NCO 1024x12 dual-port ROM, 1x stim ROM]
 Info: 	        RAMBFIFO36E1:     0/  140     0%
 Info: 	            RAMB36E1:     2/  140     1%  [axis_bram_dp_2048x32 TDM frame FIFO]
 Info: 	             DSP48E1:    16/  220     7%  [4 channels x (2 mixer + 2 symmetric FIR MAC)]
 Info: 	            BUFGCTRL:     1/   32     3%
-Info: 	                 PS7:     1/    1   100%  [M_AXI_GP0 control + S_AXI_HP0 64-bit DDR3 DMA]
+Info: 	                 PS7:     1/    1   100%  [M_AXI_GP0 'SDR1' + S_AXI_HP0 64-bit 32 MiB ring]
 
 2. Post-Route Static Timing Summary (`nextpnr.log`)
 ---------------------------------------------------
-Info: 3.1 ns logic, 10.3 ns routing
-Info: Max frequency for clock 'clk_65m': 74.57 MHz (PASS at 65.00 MHz)
+Info: 0.7 ns logic, 11.8 ns routing
+Info: Max frequency for clock 'clk_65m': 79.77 MHz (PASS at 65.00 MHz)
 Info: Slack histogram:
-Info: [  1974,   2616) |+
+Info: [  2848,   3458) |+
   Constraint   : 65.00 MHz (15.385 ns)
-  Post-Place   : 67.10 MHz (14.903 ns, WNS = +0.482 ns)
-  Post-Route   : 74.57 MHz (13.410 ns) — PASS
-  WNS (Setup)  : +1.974 ns (>= 0 ns requirement MET)
+  Post-Route   : 79.77 MHz (12.536 ns) — PASS (+22.7% margin)
+  WNS (Setup)  : +2.848 ns (>= 0 ns requirement MET)
   TNS (Setup)  :  0.000 ns (= 0 ns requirement MET)
   Converter I/O: Synchronous 65 MHz converter clock routed to `U18` (`adc_clk_o`);
-                 8-cycle `IRQF2P[1:0]` pulse stretchers (`wake_irq_f2p`, `frame_irq_f2p`).
+                 Bank 35 Arduino A0..A5 isolated + RIOB33 VAUX pass-gates enabled (`0x24a6`/`0x24a7`);
+                 `IRQ_F2P[1]` frame coalesced interrupt (`poll(POLLIN)` on `/dev/pynq-sdr-ring`).
 
 3. Static Lint, RTL Simulation & Python Fixed-Point Golden Cross-Check
 ----------------------------------------------------------------------
@@ -50,6 +51,9 @@ Info: [  1974,   2616) |+
 4. Generated Zynq Bitstream Digest (fpga_manager byte-swapped .bin)
 -------------------------------------------------------------------
   Payload Size : 4,045,564 bytes
-  RAW_SHA256   : 2599625757f09e3b043a802f6b894bce133e4d39350562a61339e04a9971329e
-  BIT_SHA256   : 7e11bc05a939017e61ab289c263b38a7abb50fb6bef613141a4eb8bfc9403564
-  BIN_SHA256   : 128f400bc2c6e68ff8544206f3aa19a63c052782f3a60c8048f24f654b3b31e6
+  RAW_SHA256   : ca70edec8a88fc663f01e9f5f52b5716e0c23eabbf339e5347659af29f35262d
+  BIT_SHA256   : f27a3b380eac96589045aa0f91806ec39533b23280a14be9c0d78efb98d47d9f
+  BIN_SHA256   : dd03822ffb2a4247883fb336a5346aba3c551838dab86599e9d3772f3e82b385
+  Live Silicon : Verified on PYNQ-Z1 (`192.168.68.81`, Linux 7.3.7 PREEMPT_RT):
+                 20,000 real FPGA 4112-B 0x53445233 frames streamed over GbE -> CUDA cuFFT + 2D CA-CFAR
+                 (0 seq_gaps, 0 ring_overruns, 0 lost UDP frames, 2,500 IRQ_F2P[1] events, exact Q5.27 PHC).

@@ -52,16 +52,32 @@ module tb_rx_ddc_udp;
     reg         hp0_bvalid  = 1'b0;
     wire        hp0_bready;
 
+    wire [31:0] unused_dma_wr_cnt, unused_dma_wr_off;
+    wire        unused_dma_inflight, unused_dma_err;
+    wire  [1:0] unused_dma_bresp;
+
     rx_ddc_udp_axi_top dut (
-        .clk_65m           (clk_65m),
-        .rst_n             (rst_n),
-        .ext_adc_ob        (ext_adc_ob),
-        .ext_adc_otr       (ext_adc_otr),
-        .pps_in            (pps_in),
-        .wake_jetson_pulse (wake_pulse),
-        .axis_tlast_mon    (tlast_mon),
-        .frame_irq_pulse   (frame_irq),
-        .m_axis_tdata      (m_axis_tdata),
+        .clk_65m            (clk_65m),
+        .rst_n              (rst_n),
+        .ext_adc_ob         (ext_adc_ob),
+        .ext_adc_otr        (ext_adc_otr),
+        .pps_in             (pps_in),
+        .wake_jetson_pulse  (wake_pulse),
+        .axis_tlast_mon     (tlast_mon),
+        .frame_irq_pulse    (frame_irq),
+        .ext_dma_ctrl_en    (1'b0),
+        .ext_dma_en         (1'b0),
+        .ext_soft_rst       (1'b0),
+        .ext_ring_base      (32'd0),
+        .ext_ring_slot_mask (12'd0),
+        .ext_ptp_en         (1'b0),
+        .ext_ptp_ns         (64'd0),
+        .dma_wr_cnt_mon     (unused_dma_wr_cnt),
+        .dma_wr_off_mon     (unused_dma_wr_off),
+        .dma_inflight_mon   (unused_dma_inflight),
+        .dma_last_bresp_mon (unused_dma_bresp),
+        .dma_err_mon        (unused_dma_err),
+        .m_axis_tdata       (m_axis_tdata),
         .m_axis_tvalid     (m_axis_tvalid),
         .m_axis_tready     (m_axis_tready),
         .m_axis_tlast      (m_axis_tlast),

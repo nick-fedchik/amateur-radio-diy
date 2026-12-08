@@ -1,15 +1,16 @@
 ================================================================================
 OpenXC7 Synthesis, Place-and-Route & Timing Report — vna_lockin_ps7_top (#2)
 Target Device : Xilinx Zynq-7020 (xc7z020clg400-1, Digilent PYNQ-Z1)
-Target Clock  : clk_65m = 65.00 MHz (period = 15.385 ns)
-Toolchain     : Yosys 0.52 (synth_xilinx -arch xc7) + nextpnr-xilinx (OpenXC7 2026-09-24)
+Target Clock  : FCLKCLK[1] = clk_65m = 65.00 MHz (period = 15.385 ns, ARMPLL / 20)
+Toolchain     : Yosys 0.52 (synth_xilinx -flatten -abc9 -arch xc7) + nextpnr-xilinx + enable_xadc_vaux_frames.py
+Kernel ABI    : Linux 7.3.7 PREEMPT_RT (CONFIG_IO_STRICT_DEVMEM=y, /dev/pynq-sdr-ring 'SDR1' + 64B S_AXI_HP0 DMA)
 ================================================================================
 
 1. Resource Utilization (`xc7z020clg400-1`, verbatim `nextpnr-xilinx`)
 ----------------------------------------------------------------------
 Info: Device utilisation:
-Info: 	          SLICE_LUTX:  2866/106400     2%
-Info: 	           SLICE_FFX:  1101/106400     1%
+Info: 	          SLICE_LUTX:  3067/106400     2%
+Info: 	           SLICE_FFX:  1999/106400     1%
 Info: 	            RAMB18E1:     1/  280     0%
 Info: 	        RAMBFIFO36E1:     0/  140     0%
 Info: 	            RAMB36E1:     0/  140     0%
@@ -19,15 +20,17 @@ Info: 	             PS7_PS7:     1/    1   100%
 
 2. Post-Route Static Timing Summary (`nextpnr.log`)
 ---------------------------------------------------
-Info: Running post-routing legalisation...
-Info: 0.4 ns logic, 7.6 ns routing
-Info: Max frequency for clock 'clk_65m': 125.03 MHz (PASS at 65.00 MHz)
+Info: 4.6 ns logic, 7.4 ns routing
+Info: Max frequency for clock 'clk_65m': 83.58 MHz (PASS at 65.00 MHz)
+Info: Slack histogram:
+Info: [  3420,   4001) |*+
   Constraint   : 65.00 MHz (15.385 ns)
-  Achieved Fmax: 125.03 MHz (7.998 ns) — PASS
-  WNS (Setup)  : +7.387 ns (>= 0 ns requirement MET)
+  Achieved Fmax: 83.58 MHz (11.965 ns) — PASS (+28.6% margin)
+  WNS (Setup)  : +3.420 ns (>= 0 ns requirement MET)
   TNS (Setup)  :  0.000 ns (= 0 ns requirement MET)
   Converter I/O: Synchronous 65 MHz converter clocks routed to `W14` (`adc_ref_clk_o`),
-                 `Y14` (`adc_test_clk_o`), and `T11` (`dac_clk_o`); 8-cycle `IRQF2P[0]` stretcher.
+                 `Y14` (`adc_test_clk_o`), and `T11` (`dac_clk_o`); `adc_ref_otr`/`adc_test_otr`
+                 routed to `Y8`/`W9` (`CK_IO39/40`) so Bank 35 `CK_A0..5` stays 100% isolated for XADC.
 
 3. Deterministic Simulation & C11 Reference Model Cross-Check
 -------------------------------------------------------------
@@ -44,5 +47,9 @@ Info: Max frequency for clock 'clk_65m': 125.03 MHz (PASS at 65.00 MHz)
 4. Generated Zynq Bitstream Digest (fpga_manager byte-swapped .bin)
 -------------------------------------------------------------------
   Payload Size : 4,045,564 bytes
-  RAW_SHA256   : 932396859fd93dcb92cc52c839e72fe9287aeeadd7c829fb3b24eb905d763468
-  BIN_SHA256   : 24709f513ba9f2df4f773c1c50af5db1ea89a4a7473c4f3e4530919cb26546c5
+  RAW_SHA256   : 0b9e82168a341832f8db740e5256af251699a2c5e43638efcd8dd9bfa906248d
+  BIT_SHA256   : 3c7325b904857f42c496561ee50b669d933ce254f0a1c60e0239ae4ba36fd58b
+  BIN_SHA256   : a006b58aecceb1461897358b5094198ddfb89fda1d7a579ac7b4debb4d390bcc
+  Live Silicon : Verified on PYNQ-Z1 (`192.168.68.81`, Linux 7.3.7 PREEMPT_RT):
+                 28/28 four-quadrant HF points matched C11 reference model with 0-bit difference
+                 across all four 48-bit accumulators via both indirect AXI4-Lite and 64-byte S_AXI_HP0 DMA.

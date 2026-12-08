@@ -35,7 +35,15 @@ module vna_lockin_axi_top (
     output reg   [1:0] s_axi_rresp,
     output reg         s_axi_rvalid,
     input  wire        s_axi_rready,
-    output wire        irq_done
+    output wire        irq_done,
+    output wire        meas_done_pulse,
+    output wire        accum_ovf_mon,
+    output wire [31:0] phase_inc_mon,
+    output wire [31:0] stim_gamma_mon,
+    output wire signed [47:0] i_ref_mon,
+    output wire signed [47:0] q_ref_mon,
+    output wire signed [47:0] i_test_mon,
+    output wire signed [47:0] q_test_mon
 );
     // Register Map (byte offsets):
     // 0x00 CTRL/STATUS : W bit[0]=meas_start (self-clearing), bit[1]=use_ext_adc,
@@ -76,6 +84,15 @@ module vna_lockin_axi_top (
     wire signed [47:0] core_q_ref;
     wire signed [47:0] core_i_test;
     wire signed [47:0] core_q_test;
+
+    assign meas_done_pulse = core_done;
+    assign accum_ovf_mon   = core_ovf;
+    assign phase_inc_mon   = reg_phase_inc;
+    assign stim_gamma_mon  = {reg_stim_im_q14, reg_stim_re_q14};
+    assign i_ref_mon       = core_i_ref;
+    assign q_ref_mon       = core_q_ref;
+    assign i_test_mon      = core_i_test;
+    assign q_test_mon      = core_q_test;
 
     // Fully pipelined 4-stage internal quadrature stimulus (matched group delay on ref & test,
     // 2x DSP48E1 with AREG/BREG + MREG + PREG and multiplier-free x3 shift-add scaling):

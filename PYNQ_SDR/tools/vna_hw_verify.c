@@ -7,10 +7,10 @@
  *     SETTLE_CYC=64)
  *   - `--self-test` verifies deterministic bit-exact 48-bit register outputs and
  *     complex reflection recovery on any Linux host
- *   - `--mmio <base_hex>` maps Zynq M_AXI_GP0 (0x40000000) via /dev/mem on physical
- *     PYNQ-Z1 hardware, pulses `sync_rst` -> `meas_start`, and compares all four
- *     48-bit hardware registers (`I_ref`, `Q_ref`, `I_test`, `Q_test`) bit-for-bit
- *     against the C11 reference model.
+ *   - `--sdr-dev /dev/pynq-sdr-ring` drives `vna_lockin_ps7_top` on Yocto Linux 7.3.7
+ *     PREEMPT_RT (`CONFIG_IO_STRICT_DEVMEM=y`, zero `/dev/mem`), verifies 28 four-quadrant
+ *     HF points bit-for-bit across both indirect AXI4-Lite registers and 64-byte `S_AXI_HP0`
+ *     DMA ring records (`poll(POLLIN)` on `IRQ_F2P[1]`).
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <math.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,11 +29,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "pynq_sdr_ring_uapi.h"
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
 
 #define VNA_CORE_MAGIC       0x564E4132u
+#define VNA_SUBCORE_ID       0x564Eu /* "VN" in STATUS[31:16] */
 #define VNA_REG_CTRL_STATUS  0x00u
 #define VNA_REG_PHASE_INC    0x04u
 #define VNA_REG_WIN_N_M1     0x08u
@@ -319,85 +323,222 @@ static int run_self_test(void) {
     return 0;
 }
 
-static int64_t mmio_read_s48(volatile uint32_t *regs, uint32_t byte_off) {
-    uint32_t lo  = regs[byte_off / 4u];
-    uint32_t hi  = regs[(byte_off + 4u) / 4u] & 0xFFFFu;
-    uint64_t u48 = ((uint64_t)hi << 32) | (uint64_t)lo;
+typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint32_t seq_id;
+    uint32_t phase_inc;
+    uint32_t status_flags;
+    uint64_t phc_ns;
+    int64_t  i_ref;
+    int64_t  q_ref;
+    int64_t  i_test;
+    int64_t  q_test;
+    uint32_t stim_gamma;
+    uint32_t trailer_magic;
+} vna_dma_record_t;
+
+_Static_assert(sizeof(vna_dma_record_t) == 64u, "VNA DMA record must be 64 bytes");
+
+static int app_read_s48(int sdr_fd, uint32_t byte_off, int64_t *out_s48) {
+    uint32_t lo = 0u, hi = 0u;
+    if (pynq_sdr_app_rd32(sdr_fd, byte_off, &lo) < 0 ||
+        pynq_sdr_app_rd32(sdr_fd, byte_off + 4u, &hi) < 0) {
+        return -1;
+    }
+    uint64_t u48 = ((uint64_t)(hi & 0xFFFFu) << 32) | (uint64_t)lo;
     if (u48 & (1ULL << 47)) {
         u48 |= 0xFFFF000000000000ULL;
     }
-    return (int64_t)u48;
+    *out_s48 = (int64_t)u48;
+    return 0;
 }
 
-static int run_mmio_verify(uintptr_t phys_base) {
-    int fd = open("/dev/mem", O_RDWR | O_SYNC);
+static int run_sdr_ring_verify(const char *sdr_dev) {
+    int fd = open(sdr_dev, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        fprintf(stderr, "ERROR: open(/dev/mem): %s\n", strerror(errno));
+        fprintf(stderr, "ERROR: open(%s): %s\n", sdr_dev, strerror(errno));
         return 1;
     }
-    void *map = mmap(NULL, 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)phys_base);
-    if (map == MAP_FAILED) {
-        fprintf(stderr, "ERROR: mmap(0x%jx): %s\n", (uintmax_t)phys_base, strerror(errno));
-        close(fd);
-        return 1;
-    }
-    volatile uint32_t *regs = (volatile uint32_t *)map;
-    uint32_t core_id = regs[VNA_REG_CORE_ID / 4u];
-    printf("[HW-VNA] CORE_ID @ 0x%jx = 0x%08" PRIx32 "\n", (uintmax_t)phys_base, core_id);
-    if (core_id != VNA_CORE_MAGIC) {
-        fprintf(stderr, "ERROR: Expected CORE_ID 0x%08X ('VNA2')\n", VNA_CORE_MAGIC);
-        munmap(map, 4096u);
+
+    struct pynq_sdr_ring_info info;
+    struct pynq_sdr_ring_status st0;
+    if (ioctl(fd, PYNQ_SDR_IOC_GET_INFO, &info) < 0 ||
+        ioctl(fd, PYNQ_SDR_IOC_GET_STATUS, &st0) < 0) {
+        perror("ioctl(GET_INFO/GET_STATUS)");
         close(fd);
         return 1;
     }
 
-    const uint32_t phase_inc = 0x04000000u;
-    const uint32_t win_n_m1  = 16383u;
-    const int16_t  re_q14    = 11351;
-    const int16_t  im_q14    = 6554;
+    uint32_t subcore = (st0.status_reg >> 16) & 0xFFFFu;
+    if (info.hw_id != PYNQ_SDR_RING_MAGIC_ID || subcore != VNA_SUBCORE_ID) {
+        fprintf(stderr, "ERROR: Unexpected hw_id=0x%08x subcore=0x%04x (expected 0x%08x / 0x%04x)\n",
+                info.hw_id, subcore, PYNQ_SDR_RING_MAGIC_ID, VNA_SUBCORE_ID);
+        close(fd);
+        return 1;
+    }
 
-    regs[VNA_REG_PHASE_INC / 4u]   = phase_inc;
-    regs[VNA_REG_WIN_N_M1 / 4u]    = win_n_m1;
-    regs[VNA_REG_STIM_GAMMA / 4u]  = ((uint32_t)(uint16_t)im_q14 << 16) | (uint16_t)re_q14;
-    regs[VNA_REG_CTRL_STATUS / 4u] = 0x0Cu; /* sync_rst=1, noise_en=1 */
+    uint32_t core_id = 0u;
+    if (pynq_sdr_app_rd32(fd, VNA_REG_CORE_ID, &core_id) < 0 || core_id != VNA_CORE_MAGIC) {
+        fprintf(stderr, "ERROR: Child CORE_ID=0x%08x (expected 0x%08x 'VNA2')\n",
+                core_id, VNA_CORE_MAGIC);
+        close(fd);
+        return 1;
+    }
+    printf("[HW-VNA] Connected to %s (FCLK1=%" PRIu32 " Hz, CORE_ID=0x%08x 'VNA2', PHC=/dev/ptp%d)\n",
+           sdr_dev, info.fclk1_hz, core_id, info.phc_index);
 
-    struct timespec ts = {0, 10000L};
-    nanosleep(&ts, NULL);
-    regs[VNA_REG_CTRL_STATUS / 4u] = 0x05u; /* sync_rst=0, noise_en=1, meas_start=1 */
+    const size_t ring_bytes = 65536u;
+    void *ring_map = mmap(NULL, ring_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (ring_map == MAP_FAILED) {
+        perror("mmap(/dev/pynq-sdr-ring)");
+        close(fd);
+        return 1;
+    }
+    memset(ring_map, 0, ring_bytes);
 
-    uint32_t status = 0u;
-    uint32_t poll_iters = 0u;
-    while (((status = regs[VNA_REG_CTRL_STATUS / 4u]) & 0x2u) == 0u) {
-        if (++poll_iters > 50000u) {
-            fprintf(stderr, "ERROR: Timeout waiting for VNA done_sticky (CTRL_STATUS=0x%08" PRIx32 ")\n",
-                    status);
-            munmap(map, 4096u);
-            close(fd);
-            return 1;
+    struct pynq_sdr_ring_start start_cfg = {
+        .ring_size_bytes = (uint32_t)ring_bytes,
+        .target_bursts   = 1u,
+        .rate_div        = 0u,
+        .oneshot         = 0u,
+    };
+    if (ioctl(fd, PYNQ_SDR_IOC_START, &start_cfg) < 0) {
+        perror("PYNQ_SDR_IOC_START");
+        munmap(ring_map, ring_bytes);
+        close(fd);
+        return 1;
+    }
+
+    /* Sweep 4 HF bands x 7 four-quadrant angles = 28 live Zynq-7020 silicon measurements */
+    const uint32_t freq_incs[] = {
+        0x04000000u, /*  1.015625 MHz */
+        0x1C000000u, /*  7.109375 MHz */
+        0x38000000u, /* 14.218750 MHz */
+        0x54000000u  /* 21.328125 MHz */
+    };
+    const double angles[] = {-180.0, -90.0, -45.0, 0.0, 30.0, 90.0, 135.0};
+    const uint32_t win_n_m1 = 16383u;
+
+    uint32_t expected_seq = 0u;
+    double   max_mag_db_err = 0.0;
+    double   max_phase_deg_err = 0.0;
+
+    for (size_t fi = 0; fi < sizeof(freq_incs) / sizeof(freq_incs[0]); ++fi) {
+        for (size_t ai = 0; ai < sizeof(angles) / sizeof(angles[0]); ++ai) {
+            double  rad    = angles[ai] * M_PI / 180.0;
+            int16_t re_q14 = (int16_t)lrint(0.80 * cos(rad) * 16384.0);
+            int16_t im_q14 = (int16_t)lrint(0.80 * sin(rad) * 16384.0);
+            uint32_t gamma_word = ((uint32_t)(uint16_t)im_q14 << 16) | (uint16_t)re_q14;
+
+            if (pynq_sdr_app_wr32(fd, VNA_REG_PHASE_INC,   freq_incs[fi]) < 0 ||
+                pynq_sdr_app_wr32(fd, VNA_REG_WIN_N_M1,    win_n_m1) < 0 ||
+                pynq_sdr_app_wr32(fd, VNA_REG_STIM_GAMMA,  gamma_word) < 0 ||
+                pynq_sdr_app_wr32(fd, VNA_REG_CTRL_STATUS, 0x0Cu) < 0 || /* sync_rst=1, noise_en=1 */
+                pynq_sdr_app_wr32(fd, VNA_REG_CTRL_STATUS, 0x05u) < 0) { /* sync_rst=0, noise_en=1, meas_start=1 */
+                perror("pynq_sdr_app_wr32(vna sweep)");
+                (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+                munmap(ring_map, ring_bytes);
+                close(fd);
+                return 1;
+            }
+
+            /* Wait for S_AXI_HP0 DMA completion interrupt on IRQ_F2P[1] */
+            struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+            int prc = poll(&pfd, 1, 1000);
+            if (prc <= 0) {
+                fprintf(stderr, "ERROR: Timeout waiting for VNA IRQ_F2P[1] at step %u\n", expected_seq);
+                (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+                munmap(ring_map, ring_bytes);
+                close(fd);
+                return 1;
+            }
+
+            struct pynq_sdr_ring_status st;
+            if (ioctl(fd, PYNQ_SDR_IOC_GET_STATUS, &st) < 0 || st.burst_count != expected_seq + 1u) {
+                fprintf(stderr, "ERROR: Unexpected burst_count=%u (expected %u)\n",
+                        st.burst_count, expected_seq + 1u);
+                (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+                munmap(ring_map, ring_bytes);
+                close(fd);
+                return 1;
+            }
+
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+            size_t slot_off = ((size_t)expected_seq * 128u) & (ring_bytes - 1u);
+            vna_dma_record_t rec;
+            memcpy(&rec, (const uint8_t *)ring_map + slot_off, sizeof(rec));
+
+            uint32_t reg_status = 0u;
+            int64_t reg_ir = 0, reg_qr = 0, reg_it = 0, reg_qt = 0;
+            if (pynq_sdr_app_rd32(fd, VNA_REG_CTRL_STATUS, &reg_status) < 0 ||
+                app_read_s48(fd, VNA_REG_I_REF_LO,  &reg_ir) < 0 ||
+                app_read_s48(fd, VNA_REG_Q_REF_LO,  &reg_qr) < 0 ||
+                app_read_s48(fd, VNA_REG_I_TEST_LO, &reg_it) < 0 ||
+                app_read_s48(fd, VNA_REG_Q_TEST_LO, &reg_qt) < 0) {
+                perror("app_read_s48");
+                (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+                munmap(ring_map, ring_bytes);
+                close(fd);
+                return 1;
+            }
+
+            bool hw_ovf = (reg_status & 0x04u) != 0u; /* bit[2] = core_ovf in vna_lockin_axi_top */
+            vna_accum_t ref = run_c11_model(freq_incs[fi], win_n_m1, re_q14, im_q14, true);
+
+            bool reg_exact = (reg_ir == ref.i_ref) && (reg_qr == ref.q_ref)
+                          && (reg_it == ref.i_test) && (reg_qt == ref.q_test)
+                          && (hw_ovf == ref.accum_ovf);
+            bool dma_exact = (rec.magic == VNA_CORE_MAGIC)
+                          && (rec.trailer_magic == PYNQ_SDR_RING_MAGIC_ID)
+                          && (rec.seq_id == expected_seq)
+                          && (rec.i_ref == ref.i_ref) && (rec.q_ref == ref.q_ref)
+                          && (rec.i_test == ref.i_test) && (rec.q_test == ref.q_test);
+
+            if (!reg_exact || !dma_exact) {
+                fprintf(stderr,
+                        "FAIL at step %u (f_inc=0x%08x, angle=%.1f): reg_exact=%d dma_exact=%d\n"
+                        "  HW_REG: Ir=%" PRId64 " Qr=%" PRId64 " It=%" PRId64 " Qt=%" PRId64 "\n"
+                        "  HW_DMA: Ir=%" PRId64 " Qr=%" PRId64 " It=%" PRId64 " Qt=%" PRId64 " magic=0x%08x\n"
+                        "  C11REF: Ir=%" PRId64 " Qr=%" PRId64 " It=%" PRId64 " Qt=%" PRId64 "\n",
+                        expected_seq, freq_incs[fi], angles[ai], reg_exact ? 1 : 0, dma_exact ? 1 : 0,
+                        reg_ir, reg_qr, reg_it, reg_qt,
+                        rec.i_ref, rec.q_ref, rec.i_test, rec.q_test, rec.magic,
+                        ref.i_ref, ref.q_ref, ref.i_test, ref.q_test);
+                (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+                munmap(ring_map, ring_bytes);
+                close(fd);
+                return 1;
+            }
+
+            double zr_re = (double)rec.i_ref,  zr_im = (double)rec.q_ref;
+            double zt_re = (double)rec.i_test, zt_im = (double)rec.q_test;
+            double denom = zr_re * zr_re + zr_im * zr_im;
+            double g_re  = (zt_re * zr_re + zt_im * zr_im) / denom;
+            double g_im  = (zt_im * zr_re - zt_re * zr_im) / denom;
+            double mag_db_err = fabs(20.0 * log10(hypot(g_re, g_im) / 0.80));
+            double ph_deg_err = fabs(remainder(atan2(g_im, g_re) * 180.0 / M_PI - angles[ai], 360.0));
+            if (mag_db_err > max_mag_db_err) max_mag_db_err = mag_db_err;
+            if (ph_deg_err > max_phase_deg_err) max_phase_deg_err = ph_deg_err;
+
+            if (fi == 0u && fabs(angles[ai] - 30.0) < 0.1) {
+                printf("[HW-VNA] Sample vector (1.015625 MHz, +30 deg, phc=%" PRIu64 " ns):\n"
+                       "         HW == REF: I_ref=%" PRId64 " Q_ref=%" PRId64
+                       " I_test=%" PRId64 " Q_test=%" PRId64 "\n",
+                       rec.phc_ns, rec.i_ref, rec.q_ref, rec.i_test, rec.q_test);
+            }
+            expected_seq++;
         }
-        nanosleep(&ts, NULL);
     }
-    bool hw_ovf = (status & 0x20u) != 0u;
 
-    int64_t hw_ir = mmio_read_s48(regs, VNA_REG_I_REF_LO);
-    int64_t hw_qr = mmio_read_s48(regs, VNA_REG_Q_REF_LO);
-    int64_t hw_it = mmio_read_s48(regs, VNA_REG_I_TEST_LO);
-    int64_t hw_qt = mmio_read_s48(regs, VNA_REG_Q_TEST_LO);
-
-    vna_accum_t ref = run_c11_model(phase_inc, win_n_m1, re_q14, im_q14, true);
-    bool exact = (hw_ir == ref.i_ref) && (hw_qr == ref.q_ref)
-              && (hw_it == ref.i_test) && (hw_qt == ref.q_test)
-              && (hw_ovf == ref.accum_ovf);
-
-    printf("[HW-VNA] HW : I_ref=%" PRId64 " Q_ref=%" PRId64 " I_test=%" PRId64 " Q_test=%" PRId64 "\n",
-           hw_ir, hw_qr, hw_it, hw_qt);
-    printf("[HW-VNA] REF: I_ref=%" PRId64 " Q_ref=%" PRId64 " I_test=%" PRId64 " Q_test=%" PRId64 "\n",
-           ref.i_ref, ref.q_ref, ref.i_test, ref.q_test);
-    printf("[HW-VNA] Bit-exact match: %s\n", exact ? "PASS" : "MISMATCH");
-
-    munmap(map, 4096u);
+    (void)ioctl(fd, PYNQ_SDR_IOC_STOP);
+    munmap(ring_map, ring_bytes);
     close(fd);
-    return exact ? 0 : 1;
+
+    printf("[HW-VNA] Bit-exact match across %u/28 silicon vectors (AXI-Lite + S_AXI_HP0 DMA + IRQ_F2P[1]): PASS\n"
+           "[HW-VNA] Max recovered |Gamma| error = %.4f dB (< 0.1 dB), max phase error = %.4f deg (< 0.5 deg)\n",
+           expected_seq, max_mag_db_err, max_phase_deg_err);
+    return (max_mag_db_err < 0.1 && max_phase_deg_err < 0.5) ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
@@ -405,10 +546,10 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
         return run_self_test();
     }
-    if (argc == 3 && strcmp(argv[1], "--mmio") == 0) {
-        uintptr_t base = (uintptr_t)strtoull(argv[2], NULL, 0);
-        return run_mmio_verify(base);
+    if (argc >= 2 && strcmp(argv[1], "--sdr-dev") == 0) {
+        const char *dev = (argc > 2) ? argv[2] : "/dev/pynq-sdr-ring";
+        return run_sdr_ring_verify(dev);
     }
-    fprintf(stderr, "Usage: %s --self-test | --mmio <0x40000000>\n", argv[0]);
+    fprintf(stderr, "Usage: %s --self-test | --sdr-dev [/dev/pynq-sdr-ring]\n", argv[0]);
     return 2;
 }

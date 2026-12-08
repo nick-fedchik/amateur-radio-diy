@@ -30,6 +30,20 @@ module rx_ddc_udp_axi_top (
     output wire        axis_tlast_mon,
     output wire        frame_irq_pulse,
 
+    // Optional external pynq-sdr-ring.ko DMA + /dev/ptp0 Q5.27 PHC override
+    input  wire        ext_dma_ctrl_en,
+    input  wire        ext_dma_en,
+    input  wire        ext_soft_rst,
+    input  wire [31:0] ext_ring_base,
+    input  wire [11:0] ext_ring_slot_mask,
+    input  wire        ext_ptp_en,
+    input  wire [63:0] ext_ptp_ns,
+    output wire [31:0] dma_wr_cnt_mon,
+    output wire [31:0] dma_wr_off_mon,
+    output wire        dma_inflight_mon,
+    output wire  [1:0] dma_last_bresp_mon,
+    output wire        dma_err_mon,
+
     // Optional direct AXI4-Stream master Tap (used when ext_stream_sink=1 in TB or Vivado DMA)
     output wire [31:0] m_axis_tdata,
     output wire        m_axis_tvalid,
@@ -93,12 +107,12 @@ module rx_ddc_udp_axi_top (
     reg [15:0] cfg_pwr_thresh;
     reg  [7:0] cfg_ch_enable;
     reg [31:0] cfg_ring_base;
-    reg  [7:0] cfg_ring_mask;
+    reg [11:0] cfg_ring_mask;
     reg [31:0] cfg_ptp_lo_wr;
     reg [31:0] cfg_ptp_hi_wr;
     reg        ptp_load_pulse;
 
-    wire core_rst_n = rst_n && !cfg_sync_rst;
+    wire core_rst_n = rst_n && !cfg_sync_rst && !ext_soft_rst;
 
     // 1. Internal deterministic 2-tone + 12-bit LFSR stimulus + ADC input mux
     wire [11:0] stim_adc_ob;
@@ -151,8 +165,9 @@ module rx_ddc_udp_axi_top (
         end
     endgenerate
 
-    // 3. Exact 65 MHz IEEE 1588 nanosecond hardware timebase
-    wire [63:0] ptp_time_ns;
+    // 3. Exact 65 MHz IEEE 1588 nanosecond hardware timebase (or external Q5.27 PHC from pynq-sdr-ring)
+    wire [63:0] int_ptp_time_ns;
+    wire [63:0] ptp_time_ns = ext_ptp_en ? ext_ptp_ns : int_ptp_time_ns;
     ptp_ns_counter_65m u_ptp (
         .clk_65m     (clk_65m),
         .rst_n       (core_rst_n),
@@ -160,7 +175,7 @@ module rx_ddc_udp_axi_top (
         .pps_sync_en (cfg_pps_sync_en),
         .load_en     (ptp_load_pulse),
         .load_ns     ({cfg_ptp_hi_wr, cfg_ptp_lo_wr}),
-        .ptp_time_ns (ptp_time_ns)
+        .ptp_time_ns (int_ptp_time_ns)
     );
 
     // 4. 4-channel TDM framer (0x53445233, 4112-byte frames) + L1 early wake detector
@@ -195,6 +210,9 @@ module rx_ddc_udp_axi_top (
     );
 
     // 5. Stream routing: S_AXI_HP0 DMA | External AXI4-Stream | AXI-Lite Spy Readout
+    wire        eff_dma_en        = ext_dma_ctrl_en ? ext_dma_en         : cfg_dma_en;
+    wire [31:0] eff_ring_base     = ext_dma_ctrl_en ? ext_ring_base      : cfg_ring_base;
+    wire [11:0] eff_ring_slot_msk = ext_dma_ctrl_en ? ext_ring_slot_mask : cfg_ring_mask;
     wire        dma_s_tready;
     wire [31:0] dma_wr_cnt;
     reg         spy_pop_pulse;
@@ -203,22 +221,27 @@ module rx_ddc_udp_axi_top (
     assign m_axis_tvalid = cfg_ext_sink ? framer_tvalid : 1'b0;
     assign m_axis_tlast  = cfg_ext_sink ? framer_tlast  : 1'b0;
 
-    assign framer_tready = cfg_dma_en   ? dma_s_tready  :
+    assign framer_tready = eff_dma_en   ? dma_s_tready  :
                            cfg_ext_sink ? m_axis_tready : spy_pop_pulse;
 
     assign axis_tlast_mon = framer_tvalid && framer_tready && framer_tlast;
+    assign dma_wr_cnt_mon = dma_wr_cnt;
+    assign dma_err_mon    = dma_bresp_err;
 
     axis_s2mm_hp0_dma u_dma (
         .clk             (clk_65m),
         .rst_n           (core_rst_n),
-        .dma_en          (cfg_dma_en),
-        .ring_base_addr  (cfg_ring_base),
-        .ring_slot_mask  (cfg_ring_mask),
+        .dma_en          (eff_dma_en),
+        .ring_base_addr  (eff_ring_base),
+        .ring_slot_mask  (eff_ring_slot_msk),
         .wr_frame_cnt    (dma_wr_cnt),
+        .wr_byte_offset  (dma_wr_off_mon),
+        .dma_inflight    (dma_inflight_mon),
+        .last_bresp      (dma_last_bresp_mon),
         .frame_irq_pulse (frame_irq_pulse),
         .axi_bresp_err   (dma_bresp_err),
         .s_axis_tdata    (framer_tdata),
-        .s_axis_tvalid   (cfg_dma_en ? framer_tvalid : 1'b0),
+        .s_axis_tvalid   (eff_dma_en ? framer_tvalid : 1'b0),
         .s_axis_tready   (dma_s_tready),
         .s_axis_tlast    (framer_tlast),
         .m_axi_awid      (m_hp0_awid),
@@ -294,8 +317,8 @@ module rx_ddc_udp_axi_top (
             cfg_stim_inc2    <= 32'h280C_8000; // ~10.15625 MHz + 12.19 kHz
             cfg_pwr_thresh   <= 16'd1200;
             cfg_ch_enable    <= 8'h0F;
-            cfg_ring_base    <= 32'h1E00_0000;
-            cfg_ring_mask    <= 8'hFF;
+            cfg_ring_base    <= 32'h1C00_0000;
+            cfg_ring_mask    <= 12'h0FF;
             cfg_ptp_lo_wr    <= 32'd0;
             cfg_ptp_hi_wr    <= 32'd0;
             ptp_load_pulse   <= 1'b0;
@@ -331,7 +354,7 @@ module rx_ddc_udp_axi_top (
                         cfg_ch_enable  <= s_axi_wdata[23:16];
                     end
                     4'h8: cfg_ring_base    <= s_axi_wdata;
-                    4'h9: cfg_ring_mask    <= s_axi_wdata[7:0];
+                    4'h9: cfg_ring_mask    <= s_axi_wdata[11:0];
                     4'hE: cfg_ptp_lo_wr    <= s_axi_wdata;
                     4'hF: begin
                         cfg_ptp_hi_wr  <= s_axi_wdata;
@@ -367,15 +390,15 @@ module rx_ddc_udp_axi_top (
                     4'h5: s_axi_rdata <= cfg_stim_inc1;
                     4'h6: s_axi_rdata <= cfg_stim_inc2;
                     4'h7: s_axi_rdata <= {8'd0, cfg_ch_enable, cfg_pwr_thresh};
-                    4'h8: s_axi_rdata <= cfg_ring_base;
-                    4'h9: s_axi_rdata <= {24'd0, cfg_ring_mask};
+                    4'h8: s_axi_rdata <= eff_ring_base;
+                    4'h9: s_axi_rdata <= {20'd0, eff_ring_slot_msk};
                     4'hA: s_axi_rdata <= dma_wr_cnt;
                     4'hB: s_axi_rdata <= axis_pkt_cnt;
                     4'hC: s_axi_rdata <= {framer_drop_cnt, framer_tlast, framer_tvalid,
                                           3'd0, dma_bresp_err, framer_fifo_lvl};
                     4'hD: begin
                         s_axi_rdata <= framer_tdata;
-                        if (!cfg_dma_en && !cfg_ext_sink && framer_tvalid)
+                        if (!eff_dma_en && !cfg_ext_sink && framer_tvalid)
                             spy_pop_pulse <= 1'b1;
                     end
                     4'hE: begin
