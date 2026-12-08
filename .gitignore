@@ -11,11 +11,15 @@ fp-info-cache
 *-erc.rpt
 *.pdf
 
-# HDL / C simulation temporaries
+# HDL / C / CUDA build outputs
 *.vvp
 *.vcd
 *.o
 *.out
+PYNQ_SDR/host_orin/orin_pipeline_bench
+PYNQ_SDR/host_orin/orin_sdr3_tx_sim
+PYNQ_SDR/labs/p1_xadc/xadc_iq_capture
+PYNQ_SDR/labs/p3_sync/orin_wake_irq_latency
 
 # Internal editorial memos (kept locally only)
 Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md

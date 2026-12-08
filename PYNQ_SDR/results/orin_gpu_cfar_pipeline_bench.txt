@@ -1,0 +1,23 @@
+=== 2D CA-CFAR AWGN Statistical Calibration ===
+  Window geometry  : Outer 15x27 (405) - Guard 5x7 (35) => N_train = 370
+  Target P_fa      : 1.000e-05 (analytical alpha = 11.693916 = +10.68 dB)
+  Evaluated cells  : 10133504 (>= 10^7 requirement)
+  False alarms     : 101 (expected 101.34 +- 4*sigma=40.27, |z|=0.03)
+  Empirical P_fa   : 9.967e-06
+  Target detection : 200 / 200 (+16 dB isolated point targets)
+  GPU SAT kernel   : 2.263 ms for 10133504 cells (4.48 Gcells/s)
+[CFAR-AWGN] PASS
+[STREAM] Ready on UDP port 19999 (Zero-Copy cudaHostAllocMapped, target 60.0 s)...
+
+=== Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+  Valid SDR3 frames : 59509 (processed on GPU: 59509)
+  Lost UDP frames   : 0 | Ring overruns: 0
+  Malformed frames  : 0
+  L1 wake frames    : 1190 | CFAR hit frames: 2968
+  Stage Latencies (ms) [p50 / p99 / p99.9]:
+    Window + cuFFT  : 0.0133 / 0.0739 / 0.1480 ms
+    2D CA-CFAR SAT  : 0.0154 / 0.0338 / 0.0532 ms
+    Total GPU exec  : 0.0287 / 0.1047 / 0.1865 ms
+    Host RX->GPIO   : 0.1235 / 1.3542 / 69.2567 ms (frame budget <= 1.6400 ms)
+    2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+[STREAM] PASS (0 lost packets, 0 ring overruns)
