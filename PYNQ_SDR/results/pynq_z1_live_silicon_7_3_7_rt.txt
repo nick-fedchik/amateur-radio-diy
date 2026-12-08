@@ -57,6 +57,14 @@ Verbatim PYNQ-Z1 Sender Output (`zynq_rx_ddc_streamer 192.168.68.57 5004 20000`)
   Mean inter-frame PHC delta = (1796712703573724641 - 1796712683409809811) / 19999 = 1,008,246.1538 ns
   Exact theoretical 65,536-clock period at 65.000 MHz = 65536 / 65e6 = 1,008,246.1538 ns (0.0 ns drift).
 
+Bit-Exact Silicon I/Q & FFT Bin Cross-Check (`12,000` consecutive frames -> `rx_ddc_golden_model.py`):
+  [ZYNQ-STREAMER] Sent 12000 frames (49344000 bytes) in 12.098 s (32.630 Mbit/s)
+  [ZYNQ-STREAMER] irq_count=1500, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796713969269578979 ns, ptp_last=1796713981367524579 ns
+  [SILICON-BIT-EXACT] Received 12000 frames (4112 B each): seq_gaps=0, bad_magic=0
+  [SILICON-BIT-EXACT] Compared 40 silicon frames (40960 IQ words = 81920 int16 samples): hdr_diffs=0, iq_word_diffs=0
+  [SILICON-BIT-EXACT] 256-pt FFT peak bins on silicon frame #10: CH0=248 (expected 248 / -8), CH1=16 (expected +16)
+  [SILICON-BIT-EXACT] PASS: 100% 0-bit difference between Zynq-7020 silicon and Python golden model!
+
 Verbatim CUDA GPU Receiver Output (`orin_pipeline_bench --port 5004 --stream-seconds 20.5`):
   === Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
     Valid SDR3 frames : 20000 (processed on GPU: 20000)

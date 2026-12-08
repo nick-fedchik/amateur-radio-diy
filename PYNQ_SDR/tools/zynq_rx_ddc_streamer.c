@@ -193,8 +193,8 @@ int main(int argc, char **argv) {
         pynq_sdr_app_wr32(sdr_fd, REG_CH1_INC,    0x38000000U) < 0 || /* 14.21875 MHz */
         pynq_sdr_app_wr32(sdr_fd, REG_CH2_INC,    0x1C000000U) < 0 || /*  7.109375 MHz */
         pynq_sdr_app_wr32(sdr_fd, REG_CH3_INC,    0x54000000U) < 0 || /* 21.328125 MHz */
-        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1,  0x38040000U) < 0 || /* CH1 +15.87 kHz */
-        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC2,  0x27FC0000U) < 0 || /* CH0 -15.87 kHz */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1,  0x38100000U) < 0 || /* CH1 +15.87 kHz (bin +16) */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC2,  0x27F80000U) < 0 || /* CH0 -7.93 kHz  (bin -8)  */
         pynq_sdr_app_wr32(sdr_fd, REG_THRESH_CFG, 0x000F04B0U) < 0) {
         perror("pynq_sdr_app_wr32(config)");
         close(sock);
