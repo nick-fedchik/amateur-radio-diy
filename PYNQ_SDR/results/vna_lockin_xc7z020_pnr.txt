@@ -1,0 +1,48 @@
+================================================================================
+OpenXC7 Synthesis, Place-and-Route & Timing Report — vna_lockin_ps7_top (#2)
+Target Device : Xilinx Zynq-7020 (xc7z020clg400-1, Digilent PYNQ-Z1)
+Target Clock  : clk_65m = 65.00 MHz (period = 15.385 ns)
+Toolchain     : Yosys 0.52 (synth_xilinx -arch xc7) + nextpnr-xilinx (OpenXC7 2026-09-24)
+================================================================================
+
+1. Resource Utilization (`xc7z020clg400-1`, verbatim `nextpnr-xilinx`)
+----------------------------------------------------------------------
+Info: Device utilisation:
+Info: 	          SLICE_LUTX:  2866/106400     2%
+Info: 	           SLICE_FFX:  1101/106400     1%
+Info: 	            RAMB18E1:     1/  280     0%
+Info: 	        RAMBFIFO36E1:     0/  140     0%
+Info: 	            RAMB36E1:     0/  140     0%
+Info: 	             DSP48E1:     6/  220     2%
+Info: 	            BUFGCTRL:     1/   32     3%
+Info: 	             PS7_PS7:     1/    1   100%
+
+2. Post-Route Static Timing Summary (`nextpnr.log`)
+---------------------------------------------------
+Info: Running post-routing legalisation...
+Info: 0.4 ns logic, 7.6 ns routing
+Info: Max frequency for clock 'clk_65m': 125.03 MHz (PASS at 65.00 MHz)
+  Constraint   : 65.00 MHz (15.385 ns)
+  Achieved Fmax: 125.03 MHz (7.998 ns) — PASS
+  WNS (Setup)  : +7.387 ns (>= 0 ns requirement MET)
+  TNS (Setup)  :  0.000 ns (= 0 ns requirement MET)
+  Converter I/O: Synchronous 65 MHz converter clocks routed to `W14` (`adc_ref_clk_o`),
+                 `Y14` (`adc_test_clk_o`), and `T11` (`dac_clk_o`); 8-cycle `IRQF2P[0]` stretcher.
+
+3. Deterministic Simulation & C11 Reference Model Cross-Check
+-------------------------------------------------------------
+  Verilator 5.032 (-Wall) : 0 warnings, 0 errors
+  Icarus Verilog (-g2012) : 14/14 test cases PASS
+    - 4-quadrant sweep (-180..+180 deg, |Gamma|=0.80, N=16384):
+      max ||G|_meas - |G|_true| = 0.00006, max |dphi| = 0.001 deg
+    - Dynamic range sweep (0 dB .. -50 dB): PASS
+    - Bit-exact deterministic sync_rst vector (PHASE_INC=0x04000000, N=16384, Gamma=0.60@30deg):
+      RTL (tb_vna_lockin) : I_ref=0x0005_fe63ef00 Q_ref=0x0000_00000000 I_test=0x0004_27069916 Q_test=0x0002_65c838d8
+      C11 (vna_hw_verify) : I_ref=0x0005_fe63ef00 Q_ref=0x0000_00000000 I_test=0x0004_27069916 Q_test=0x0002_65c838d8
+      Difference          : 0 bits across all 4x48-bit accumulators.
+
+4. Generated Zynq Bitstream Digest (fpga_manager byte-swapped .bin)
+-------------------------------------------------------------------
+  Payload Size : 4,045,564 bytes
+  RAW_SHA256   : 932396859fd93dcb92cc52c839e72fe9287aeeadd7c829fb3b24eb905d763468
+  BIN_SHA256   : 24709f513ba9f2df4f773c1c50af5db1ea89a4a7473c4f3e4530919cb26546c5

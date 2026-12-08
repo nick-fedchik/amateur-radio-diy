@@ -1,0 +1,55 @@
+================================================================================
+OpenXC7 Synthesis, Place-and-Route & Timing Report — rx_ddc_udp_ps7_top (#1)
+Target Device : Xilinx Zynq-7020 (xc7z020clg400-1, Digilent PYNQ-Z1)
+Target Clock  : clk_65m = 65.00 MHz (period = 15.385 ns)
+Toolchain     : Yosys 0.52 (synth_xilinx -flatten -arch xc7) + nextpnr-xilinx (OpenXC7 2026-09-24)
+================================================================================
+
+1. Resource Utilization (`xc7z020clg400-1`, verbatim `nextpnr-xilinx`)
+----------------------------------------------------------------------
+Info: Device utilisation:
+Info: 	          SLICE_LUTX: 18264/106400    17%
+Info: 	           SLICE_FFX: 13355/106400    12%
+Info: 	              CARRY4:  1225/13300     9%
+Info: 	            RAMB18E1:     5/  280     1%  [4x DDC NCO 1024x12 dual-port ROM, 1x stim ROM]
+Info: 	        RAMBFIFO36E1:     0/  140     0%
+Info: 	            RAMB36E1:     2/  140     1%  [axis_bram_dp_2048x32 TDM frame FIFO]
+Info: 	             DSP48E1:    16/  220     7%  [4 channels x (2 mixer + 2 symmetric FIR MAC)]
+Info: 	            BUFGCTRL:     1/   32     3%
+Info: 	                 PS7:     1/    1   100%  [M_AXI_GP0 control + S_AXI_HP0 64-bit DDR3 DMA]
+
+2. Post-Route Static Timing Summary (`nextpnr.log`)
+---------------------------------------------------
+Info: 3.1 ns logic, 10.3 ns routing
+Info: Max frequency for clock 'clk_65m': 74.57 MHz (PASS at 65.00 MHz)
+Info: Slack histogram:
+Info: [  1974,   2616) |+
+  Constraint   : 65.00 MHz (15.385 ns)
+  Post-Place   : 67.10 MHz (14.903 ns, WNS = +0.482 ns)
+  Post-Route   : 74.57 MHz (13.410 ns) — PASS
+  WNS (Setup)  : +1.974 ns (>= 0 ns requirement MET)
+  TNS (Setup)  :  0.000 ns (= 0 ns requirement MET)
+  Converter I/O: Synchronous 65 MHz converter clock routed to `U18` (`adc_clk_o`);
+                 8-cycle `IRQF2P[1:0]` pulse stretchers (`wake_irq_f2p`, `frame_irq_f2p`).
+
+3. Static Lint, RTL Simulation & Python Fixed-Point Golden Cross-Check
+----------------------------------------------------------------------
+  Verilator 5.032 (--lint-only -Wall) : 0 warnings, 0 errors across all 12 Verilog modules
+  Icarus Verilog (-g2012) + pytest    : 3/3 test suites PASS
+    - test_rtl_vs_python_golden_bit_exact:
+      4 consecutive 4112-byte (16,448 B) 0x53445233 frames + 64-bit S_AXI_HP0 DDR3 DMA ring:
+      0 bit differences across all 4,112 32-bit words (headers, PTPv2 timestamps, wake_mask, IQ).
+    - test_cic_fir_frequency_response_and_nco_sfdr:
+      CIC4 (R=64) + 47-tap inverse-sinc^4 FIR (R=4) passband flatness (+-85 kHz): within [-0.15, +0.05] dB;
+      stopband alias rejection: > 75 dB; 19-bit LFSR phase dither lifts NCO SFDR from 56.28 to 87.89 dBc.
+    - test_10240_sample_stream_continuity_and_fft_bin_accuracy:
+      40 consecutive frames (10,240 complex samples/channel): exact bin +16 (CH1) and bin 248/-8 (CH0),
+      0 sequence gaps, L1 wake_mask = 0x03 on active channels / 0x00 on out-of-band channels,
+      spur-free out-of-band DDC channel suppression = 90.28 dB.
+
+4. Generated Zynq Bitstream Digest (fpga_manager byte-swapped .bin)
+-------------------------------------------------------------------
+  Payload Size : 4,045,564 bytes
+  RAW_SHA256   : 2599625757f09e3b043a802f6b894bce133e4d39350562a61339e04a9971329e
+  BIT_SHA256   : 7e11bc05a939017e61ab289c263b38a7abb50fb6bef613141a4eb8bfc9403564
+  BIN_SHA256   : 128f400bc2c6e68ff8544206f3aa19a63c052782f3a60c8048f24f654b3b31e6
