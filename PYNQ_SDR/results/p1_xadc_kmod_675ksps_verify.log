@@ -1,0 +1,50 @@
+=== Dual-PYNQ-Z1 High-Rate PS7 XADCIF Quadrature Kernel Driver Verification (#5) ===
+Date (UTC): 2026-12-08 22:10:51 UTC
+
+----------------------------------------------------------------------
+Board: 192.168.68.81 (Linux 7.3.7 #1 SMP PREEMPT_RT Mon Nov 30 11:56:47 UTC 2026 armv7l)
+----------------------------------------------------------------------
+[XADC-KMOD] Mode=SIMULTANEOUS (0x4000, 0.00 us dual-SAR) | VAUX1+VAUX9 | N=16384 -> /tmp/xadc_sim.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675593.15 SPS (24.251 ms)
+[XADC-KMOD] torn_pairs=39, sync_events=39, fifo_underruns=0, die_temp=41.83 C
+[XADC-KMOD] DRP CONF1=0x4f0f CONF2=0x0200 SEQ00=0x0000 SEQ01=0x0022
+[XADC-KMOD] Bias I=0.00 mV, Q=6.30 mV | swing=[0.00 .. 7.08] mV
+[XADC-KMOD] Mode=SEQUENTIAL (0x2000, ~2.70 us single-SAR MUX skew) | VAUX1+VAUX9 | N=16384 -> /tmp/xadc_seq9.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675601.20 SPS (24.251 ms)
+[XADC-KMOD] torn_pairs=0, sync_events=112, fifo_underruns=0, die_temp=41.59 C
+[XADC-KMOD] DRP CONF1=0x2f0f CONF2=0x0220 SEQ00=0x0000 SEQ01=0x0202
+[XADC-KMOD] Bias I=0.00 mV, Q=0.00 mV | swing=[0.00 .. 0.24] mV
+[XADC-KMOD] Mode=SEQUENTIAL (0x2000, ~2.70 us single-SAR MUX skew) | VAUX1+VAUX6 | N=16384 -> /tmp/xadc_seq6.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675656.59 SPS (24.249 ms)
+[XADC-KMOD] torn_pairs=3, sync_events=111, fifo_underruns=0, die_temp=42.08 C
+[XADC-KMOD] DRP CONF1=0x2f0f CONF2=0x0220 SEQ00=0x0000 SEQ01=0x0042
+[XADC-KMOD] Bias I=0.00 mV, Q=0.00 mV | swing=[0.00 .. 0.49] mV
+[XADC-IIO] Captured 1024 vaux1/vaux9 pairs (A0+A1 paired (ADC-A vaux1 + ADC-B vaux9), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_iio.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=10808.0 SPS, die_temp=41.71 C, mean(vaux1)=0.01 mV, mean(vaux9)=6.29 mV
+S_AXI_HP0 mmap data: 512/512 64-bit IQ words (incl. wraparound) bit-exact!
+XADC VAUX A0/A1    : vaux1_raw=0 (A0~0.0 mV), vaux9_raw=24 (A1~19.5 mV)
+PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!
+
+----------------------------------------------------------------------
+Board: 192.168.68.69 (Linux 7.3.7 #1 SMP PREEMPT_RT Mon Nov 30 11:56:47 UTC 2026 armv7l)
+----------------------------------------------------------------------
+[XADC-KMOD] Mode=SIMULTANEOUS (0x4000, 0.00 us dual-SAR) | VAUX1+VAUX9 | N=16384 -> /tmp/xadc_sim.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675612.96 SPS (24.251 ms)
+[XADC-KMOD] torn_pairs=1235, sync_events=1235, fifo_underruns=0, die_temp=45.16 C
+[XADC-KMOD] DRP CONF1=0x4f0f CONF2=0x0200 SEQ00=0x0000 SEQ01=0x0022
+[XADC-KMOD] Bias I=3.64 mV, Q=1.53 mV | swing=[0.49 .. 4.40] mV
+[XADC-KMOD] Mode=SEQUENTIAL (0x2000, ~2.70 us single-SAR MUX skew) | VAUX1+VAUX9 | N=16384 -> /tmp/xadc_seq9.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675618.98 SPS (24.250 ms)
+[XADC-KMOD] torn_pairs=1392, sync_events=4002, fifo_underruns=0, die_temp=44.54 C
+[XADC-KMOD] DRP CONF1=0x2f0f CONF2=0x0220 SEQ00=0x0000 SEQ01=0x0202
+[XADC-KMOD] Bias I=3.62 mV, Q=3.63 mV | swing=[0.00 .. 4.40] mV
+[XADC-KMOD] Mode=SEQUENTIAL (0x2000, ~2.70 us single-SAR MUX skew) | VAUX1+VAUX6 | N=16384 -> /tmp/xadc_seq6.csv
+[XADC-KMOD] DCLK=50000000 Hz, pair_cycles=74, hw_rate=675675.68 SPS, wall_rate=675614.85 SPS (24.251 ms)
+[XADC-KMOD] torn_pairs=1450, sync_events=3995, fifo_underruns=0, die_temp=44.79 C
+[XADC-KMOD] DRP CONF1=0x2f0f CONF2=0x0220 SEQ00=0x0000 SEQ01=0x0042
+[XADC-KMOD] Bias I=3.62 mV, Q=3.62 mV | swing=[0.00 .. 4.40] mV
+[XADC-IIO] Captured 1024 vaux1/vaux9 pairs (A0+A1 paired (ADC-A vaux1 + ADC-B vaux9), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_iio.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=9296.5 SPS, die_temp=45.03 C, mean(vaux1)=3.71 mV, mean(vaux9)=1.52 mV
+S_AXI_HP0 mmap data: 512/512 64-bit IQ words (incl. wraparound) bit-exact!
+XADC VAUX A0/A1    : vaux1_raw=16 (A0~13.0 mV), vaux9_raw=6 (A1~4.9 mV)
+PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!

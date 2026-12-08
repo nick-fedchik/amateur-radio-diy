@@ -153,6 +153,7 @@ int main(int argc, char **argv) {
     bool        do_status  = false;
     bool        do_stop    = false;
     bool        do_cont    = false;
+    bool        do_wait    = false;
     uint32_t    burst_n    = 0U;
     double      wake_khz   = 1.0;
     double      wake_w_us  = 10.0;
@@ -170,8 +171,18 @@ int main(int argc, char **argv) {
             do_stop = true;
         } else if (strcmp(argv[i], "--continuous") == 0) {
             do_cont = true;
+        } else if (strcmp(argv[i], "--wait") == 0) {
+            do_wait = true;
         } else if (strcmp(argv[i], "--burst") == 0 && i + 1 < argc) {
-            burst_n = (uint32_t)strtoul(argv[++i], NULL, 0);
+            char *endp = NULL;
+            errno = 0;
+            unsigned long bn = strtoul(argv[++i], &endp, 0);
+            if (errno != 0 || endp == argv[i] || *endp != '\0' || bn == 0UL || bn > 0xFFFFFFFFUL) {
+                fprintf(stderr, "[P3-SYNC-CTL] Invalid --burst count '%s' (expected 1..2^32-1)\n",
+                        argv[i]);
+                return 2;
+            }
+            burst_n = (uint32_t)bn;
         } else if (strcmp(argv[i], "--wake-khz") == 0 && i + 1 < argc) {
             wake_khz = strtod(argv[++i], NULL);
         } else if (strcmp(argv[i], "--wake-width-us") == 0 && i + 1 < argc) {
@@ -179,7 +190,7 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr,
                     "Usage: %s [--self-test] [--sdr-dev /dev/pynq-sdr-ring]\n"
-                    "          [--status | --stop | --continuous | --burst N]\n"
+                    "          [--status | --stop | --continuous | --burst N [--wait]]\n"
                     "          [--wake-khz 1.0] [--wake-width-us 10.0]\n",
                     argv[0]);
             return 2;
@@ -214,6 +225,30 @@ int main(int argc, char **argv) {
         if (burst_n > 0U) {
             wr_err |= wr32_checked(fd, REG_TARGET_WAKE, burst_n);
             wr_err |= wr32_checked(fd, REG_CTRL, CTRL_ENABLE | CTRL_BURST_MODE | CTRL_PPS_EN | CTRL_WAKE_EN);
+            if (wr_err == 0 && do_wait) {
+                double est_s = (double)burst_n / ((wake_khz > 0.001 ? wake_khz : 1.0) * 1000.0);
+                uint64_t max_polls = (uint64_t)((est_s + 2.0) * 500.0) + 100ULL;
+                bool saw_done = false;
+                for (uint64_t p = 0; p < max_polls; ++p) {
+                    uint32_t st_reg = 0U;
+                    if (pynq_sdr_app_rd32(fd, REG_STATUS, &st_reg) < 0) {
+                        wr_err = 1;
+                        break;
+                    }
+                    if (((st_reg >> 2) & 1U) != 0U) {
+                        saw_done = true;
+                        break;
+                    }
+                    struct timespec ts = { .tv_sec = 0, .tv_nsec = 2000000L };
+                    nanosleep(&ts, NULL);
+                }
+                if (wr_err == 0 && !saw_done) {
+                    fprintf(stderr,
+                            "[P3-SYNC-CTL] ERROR: timed out waiting for burst_done (target=%" PRIu32 ")\n",
+                            burst_n);
+                    wr_err = 1;
+                }
+            }
         } else {
             wr_err |= wr32_checked(fd, REG_CTRL, CTRL_ENABLE | CTRL_PPS_EN | CTRL_WAKE_EN);
         }

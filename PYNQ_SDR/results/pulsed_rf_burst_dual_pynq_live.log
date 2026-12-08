@@ -1,0 +1,69 @@
+=== Live Dual-PYNQ Pulsed RF Burst -> Zero-Copy CUDA 2D CA-CFAR + CFAR_HIT Verification (#4 & #3) ===
+Date (UTC): 2026-12-08 22:10:06 UTC
+
+--- Step 1: Load rx_ddc_udp.bin on 192.168.68.81 and 192.168.68.69 ---
+--- Step 2: Stream 10,000 frames/board (20% and 25% pulsed RF duty) to CUDA pipeline ---
+[ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.57:5004
+[ZYNQ-STREAMER] Pulsed RF burst mode: period=200.0 ms, on=40.0 ms (duty=20.0%)
+[ZYNQ-STREAMER] Sent 10000 frames (41120000 bytes) in 10.082 s (32.628 Mbit/s)
+[ZYNQ-STREAMER] irq_count=1250, seq_gaps=0, ring_overruns=0, bad_ptp=0, pulse_toggles=101, ptp_first=1796767809641226023 ns, ptp_last=1796767819722679315 ns
+[ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.57:5004
+[ZYNQ-STREAMER] Pulsed RF burst mode: period=200.0 ms, on=50.0 ms (duty=25.0%)
+[ZYNQ-STREAMER] Sent 10000 frames (41120000 bytes) in 10.082 s (32.630 Mbit/s)
+[ZYNQ-STREAMER] irq_count=1250, seq_gaps=0, ring_overruns=0, bad_ptp=0, pulse_toggles=101, ptp_first=1796767809606751467 ns, ptp_last=1796767819688204759 ns
+[STREAM] Ready on UDP port 5004 (Zero-Copy, target 12.0 s)...
+
+=== Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+  Active SDR nodes  : 2 (8 total DDC channels)
+    Node[0] 192.168.68.69  :36164 -> rx=10000 frames, lost=0
+    Node[1] 192.168.68.81  :33303 -> rx=10000 frames, lost=0
+  Valid SDR3 frames : 20000 (processed on GPU: 20000)
+  Lost UDP frames   : 0 | Ring overruns: 0
+  Malformed frames  : 0
+  L1 wake frames    : 4639 | CFAR hit frames: 4621
+  Stage Latencies [p50 / p99 / p99.9]:
+    Ring Queue Wait : 0.1422 / 1.2284 / 3.1345 ms
+    Window + cuFFT  : 0.0141 / 0.0533 / 0.1034 ms
+    2D CA-CFAR SAT  : 0.0174 / 0.1434 / 0.5898 ms
+    CFAR_HIT GPIO   : 2.892 / 27.297 / 40.038 us (4621 file pulses)
+    Total GPU exec  : 0.0399 / 0.1895 / 0.6113 ms
+    Host RX->GPIO   : 0.2237 / 1.3489 / 3.1691 ms (Orin p99 budget <= 1.6400 ms)
+    2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+[STREAM] PASS (0 lost packets, 0 ring overruns)
+CFAR_HIT pulse lines logged: 0
+
+--- Step 3: Load p3_sync.bin, verify --stop cold check & --burst 1000 --wait, then restore stock pynq-z1-sdr.bin ---
+[192.168.68.81]
+=== PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+  FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+  Child Magic       : 0x50335359 ("P3SY")
+  CTRL / STATUS     : 0x00000000 / 0x00000008 (enable=0, burst_mode=0, burst_done=0)
+  1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=0
+  WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=0 / target=10000
+  CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+=== PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+  FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+  Child Magic       : 0x50335359 ("P3SY")
+  CTRL / STATUS     : 0x0000000f / 0x0000002d (enable=1, burst_mode=1, burst_done=1)
+  1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=2
+  WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=1000 / target=1000
+  CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+XADC VAUX A0/A1    : vaux1_raw=0 (A0~0.0 mV), vaux9_raw=26 (A1~21.1 mV)
+PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!
+[192.168.68.69]
+=== PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+  FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+  Child Magic       : 0x50335359 ("P3SY")
+  CTRL / STATUS     : 0x00000000 / 0x00000008 (enable=0, burst_mode=0, burst_done=0)
+  1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=0
+  WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=0 / target=10000
+  CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+=== PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+  FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+  Child Magic       : 0x50335359 ("P3SY")
+  CTRL / STATUS     : 0x0000000f / 0x0000002d (enable=1, burst_mode=1, burst_done=1)
+  1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=2
+  WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=1000 / target=1000
+  CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+XADC VAUX A0/A1    : vaux1_raw=16 (A0~13.0 mV), vaux9_raw=5 (A1~4.1 mV)
+PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!

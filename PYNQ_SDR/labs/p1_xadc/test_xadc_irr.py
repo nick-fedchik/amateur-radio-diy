@@ -109,3 +109,67 @@ def test_c11_capture_and_irr_curve_across_2_to_20_khz(tmp_path: Path) -> None:
     m_jit = evaluate_xadc_iq(raw_i_jit, raw_q_jit, t_ns=t_ns_jit)
     assert abs(m_jit.tone_freq_hz - f_test) < 25.0
     assert abs(m_jit.irr_db - analytical_mux_skew_irr_db(f_test, 1.0e-6)) < 0.40
+
+
+def test_zynq_xadcif_240ksps_rate_and_1_04us_skew() -> None:
+    """Verify exact Zynq-7020 PS7 XADCIF (TCK=50 MHz, ADCCLK=25 MHz, 240,384.62 SPS) across 2..20 kHz."""
+    fs_pair = 50_000_000.0 / 208.0  # 240,384.615... SPS (4 * 52 DCLK per 4-channel sequence)
+    skew_seq = 26.0 / 25_000_000.0  # 1.040 us (26 ADCCLK at 25.000 MHz)
+    n_pts = 16384
+    idx = np.arange(n_pts, dtype=np.float64)
+    t_sec = idx / fs_pair
+    t_ns = np.rint(t_sec * 1.0e9)
+
+    for f_hz in DEFAULT_FREQS_HZ:
+        raw_i = np.rint((0.497 + 0.400 * np.cos(2.0 * math.pi * f_hz * t_sec)) * 4095.0)
+        raw_q_seq = np.rint((0.497 + 0.400 * np.sin(2.0 * math.pi * f_hz * (t_sec + skew_seq))) * 4095.0)
+        raw_q_sim = np.rint((0.497 + 0.400 * np.sin(2.0 * math.pi * f_hz * t_sec)) * 4095.0)
+
+        m_seq = evaluate_xadc_iq(raw_i, raw_q_seq, pair_rate_hz=fs_pair, expected_freq_hz=f_hz, skew_ref_sec=skew_seq, t_ns=t_ns)
+        m_sim = evaluate_xadc_iq(raw_i, raw_q_sim, pair_rate_hz=fs_pair, expected_freq_hz=f_hz, skew_ref_sec=skew_seq, t_ns=t_ns)
+
+        assert abs(m_seq.irr_db - analytical_mux_skew_irr_db(f_hz, skew_seq)) < 0.35
+        assert m_sim.irr_db > 65.0
+
+
+def test_ps7_xadcif_675ksps_eos_synchronized_irr() -> None:
+    """Verify 675.68 kSPS PS7 XADCIF serial stream + EOS coherency matches UG480 across 2..20 kHz."""
+    fs_read = 50_000_000.0 / 74.0     # IGAP=2 => 37 TCK/word => 675,675.68 SPS
+    dt_read = 1.0 / fs_read           # 1,480 ns
+    dt_word = 0.5 * dt_read           # 740 ns serial spacing between READ VAUX1 and READ VAUX9
+    t_conv = 26.0 / 9_630_000.0       # 2.700 us XADC internal oscillator conversion time
+    t_seq = 2.0 * t_conv              # 5.400 us 2-slot sequence period
+    n_pts = 16384
+    t_i = np.arange(n_pts, dtype=np.float64) * dt_read
+    t_q = t_i + dt_word
+    t0_phase = 1.23e-6
+
+    for f_hz in DEFAULT_FREQS_HZ:
+        m_i = np.floor((t_i + t0_phase) / t_seq).astype(np.int64)
+        # Simultaneous: both ADCs sample & latch together at m * t_seq
+        m_q_sim = np.floor((t_q + t0_phase) / t_seq).astype(np.int64)
+        i_sim = np.rint((0.497 + 0.400 * np.cos(2.0 * math.pi * f_hz * (m_i * t_seq))) * 4095.0)
+        q_sim = np.rint((0.497 + 0.400 * np.sin(2.0 * math.pi * f_hz * (m_q_sim * t_seq))) * 4095.0)
+        for k in range(1, n_pts - 1):
+            if i_sim[k] == i_sim[k - 1] and i_sim[k + 1] != i_sim[k] and q_sim[k] != q_sim[k - 1] and q_sim[k] == q_sim[k + 1]:
+                i_sim[k] = i_sim[k + 1]
+        res_sim = evaluate_xadc_iq(i_sim, q_sim, pair_rate_hz=fs_read, expected_freq_hz=f_hz, skew_ref_sec=t_conv)
+        assert res_sim.irr_db > 50.0
+
+        # Sequential: Slot 0 (I) latches at t_conv, Slot 1 (Q) samples at +t_conv and latches at 2*t_conv (EOS)
+        m_q_seq = np.floor((t_q + t0_phase - t_conv) / t_seq).astype(np.int64)
+        i_seq_in = np.rint((0.497 + 0.400 * np.cos(2.0 * math.pi * f_hz * (m_i * t_seq))) * 4095.0)
+        q_seq_in = np.rint((0.497 + 0.400 * np.sin(2.0 * math.pi * f_hz * (m_q_seq * t_seq + t_conv))) * 4095.0)
+        i_seq = i_seq_in.copy()
+        q_seq = q_seq_in.copy()
+        latched_i, latched_q, prev_q = i_seq_in[0], q_seq_in[0], q_seq_in[0]
+        for k in range(1, n_pts):
+            settled = k >= 2 and i_seq_in[k] == i_seq_in[k - 1] == i_seq_in[k - 2] and i_seq_in[k] != latched_i
+            if q_seq_in[k] != prev_q or settled:
+                latched_i, latched_q = i_seq_in[k], q_seq_in[k]
+            prev_q = q_seq_in[k]
+            i_seq[k], q_seq[k] = latched_i, latched_q
+        res_seq = evaluate_xadc_iq(i_seq, q_seq, pair_rate_hz=fs_read, expected_freq_hz=f_hz, skew_ref_sec=t_conv)
+        assert abs(res_seq.irr_db - analytical_mux_skew_irr_db(f_hz, t_conv)) < 0.25
+
+

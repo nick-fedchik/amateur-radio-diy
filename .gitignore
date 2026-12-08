@@ -11,11 +11,18 @@ fp-info-cache
 *-erc.rpt
 *.pdf
 
-# HDL / C / CUDA / TensorRT build outputs
+# HDL / C / CUDA / TensorRT / Kernel build outputs
 *.vvp
 *.vcd
 *.o
 *.out
+*.arm
+*.ko
+*.mod
+*.mod.c
+*.cmd
+modules.order
+Module.symvers
 *.engine
 PYNQ_SDR/host_orin/amc_eval_*.npz
 PYNQ_SDR/host_orin/orin_pipeline_bench

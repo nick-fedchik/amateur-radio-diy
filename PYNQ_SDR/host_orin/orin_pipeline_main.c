@@ -245,17 +245,22 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
 
     /* Size latency arrays for up to 4 concurrent PYNQ-Z1 nodes (4 * ~1000 pkt/s) */
     const size_t max_samples = (size_t)(stream_seconds * 4200.0) + 8192U;
-    double *fft_ms_arr  = (double *)calloc(max_samples, sizeof(double));
-    double *cfar_ms_arr = (double *)calloc(max_samples, sizeof(double));
-    double *trt_ms_arr  = (double *)calloc(max_samples, sizeof(double));
-    double *gpu_ms_arr  = (double *)calloc(max_samples, sizeof(double));
-    double *e2e_ms_arr  = (double *)calloc(max_samples, sizeof(double));
-    if (!fft_ms_arr || !cfar_ms_arr || !trt_ms_arr || !gpu_ms_arr || !e2e_ms_arr) {
+    double *qwait_ms_arr = (double *)calloc(max_samples, sizeof(double));
+    double *fft_ms_arr   = (double *)calloc(max_samples, sizeof(double));
+    double *cfar_ms_arr  = (double *)calloc(max_samples, sizeof(double));
+    double *trt_ms_arr   = (double *)calloc(max_samples, sizeof(double));
+    double *gpio_us_arr  = (double *)calloc(max_samples, sizeof(double));
+    double *gpu_ms_arr   = (double *)calloc(max_samples, sizeof(double));
+    double *e2e_ms_arr   = (double *)calloc(max_samples, sizeof(double));
+    if (!qwait_ms_arr || !fft_ms_arr || !cfar_ms_arr || !trt_ms_arr ||
+        !gpio_us_arr || !gpu_ms_arr || !e2e_ms_arr) {
         stop_flag = 1;
         pthread_join(rx_tid, NULL);
+        free(qwait_ms_arr);
         free(fft_ms_arr);
         free(cfar_ms_arr);
         free(trt_ms_arr);
+        free(gpio_us_arr);
         free(gpu_ms_arr);
         free(e2e_ms_arr);
         close(wake_efd);
@@ -270,13 +275,14 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
     (void)orin_gpu_process_slot(gpu_ctx, 0ULL, &warm);
     (void)orin_gpu_reset_history(gpu_ctx);
 
-    uint64_t rd_idx       = 0ULL;
-    size_t   recorded     = 0U;
-    size_t   trt_recorded = 0U;
-    uint64_t cfar_bursts  = 0ULL;
+    uint64_t rd_idx        = 0ULL;
+    size_t   recorded      = 0U;
+    size_t   trt_recorded  = 0U;
+    size_t   gpio_recorded = 0U;
+    uint64_t cfar_bursts   = 0ULL;
     uint64_t amc_hist[SDR3_AMC_CLASSES] = {0};
-    uint64_t t_start_ns   = 0ULL;
-    uint64_t deadline_ns  = 0ULL;
+    uint64_t t_start_ns    = 0ULL;
+    uint64_t deadline_ns   = 0ULL;
 
     printf("[STREAM] Ready on UDP port %u (Zero-Copy%s, target %.1f s)...\n",
            (unsigned)port, has_trt ? " + TensorRT FP16 AMC" : "", stream_seconds);
@@ -291,11 +297,17 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
                 t_start_ns  = orin_monotonic_raw_ns();
                 deadline_ns = t_start_ns + (uint64_t)(stream_seconds * 1e9) + 1500000000ULL;
             }
-            uint64_t rx_ts = ring->rx_mono_ns[rd_idx % SDR3_RING_SLOTS];
+            uint64_t rx_ts     = ring->rx_mono_ns[rd_idx % SDR3_RING_SLOTS];
+            uint64_t gpu_t0_ns = orin_monotonic_raw_ns();
             orin_gpu_frame_metrics_t m;
             if (orin_gpu_process_slot(gpu_ctx, rd_idx, &m) == 0) {
                 if (m.hit_count > 0U) {
-                    (void)orin_gpio_hit_pulse(&hit_sink, orin_monotonic_raw_ns(), m.hit_count);
+                    uint64_t g0_ns = orin_monotonic_raw_ns();
+                    (void)orin_gpio_hit_pulse(&hit_sink, g0_ns, m.hit_count);
+                    uint64_t g1_ns = orin_monotonic_raw_ns();
+                    if (hit_sink.fd >= 0 && gpio_recorded < max_samples) {
+                        gpio_us_arr[gpio_recorded++] = (double)(g1_ns - g0_ns) * 1e-3;
+                    }
                     cfar_bursts++;
                     if (m.amc_class_id >= 0 && m.amc_class_id < (int8_t)SDR3_AMC_CLASSES) {
                         amc_hist[(int)m.amc_class_id]++;
@@ -303,10 +315,13 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
                 }
                 uint64_t done_ns = orin_monotonic_raw_ns();
                 if (recorded < max_samples) {
-                    fft_ms_arr[recorded]  = (double)m.win_fft_ms;
-                    cfar_ms_arr[recorded] = (double)m.cfar_ms;
-                    gpu_ms_arr[recorded]  = (double)m.total_gpu_ms;
-                    e2e_ms_arr[recorded]  = (double)(done_ns - rx_ts) * 1e-6;
+                    qwait_ms_arr[recorded] = (gpu_t0_ns > rx_ts)
+                                                 ? ((double)(gpu_t0_ns - rx_ts) * 1e-6)
+                                                 : 0.0;
+                    fft_ms_arr[recorded]   = (double)m.win_fft_ms;
+                    cfar_ms_arr[recorded]  = (double)m.cfar_ms;
+                    gpu_ms_arr[recorded]   = (double)m.total_gpu_ms;
+                    e2e_ms_arr[recorded]   = (double)(done_ns - rx_ts) * 1e-6;
                     recorded++;
                 }
                 if (m.amc_trt_ms > 0.0f && trt_recorded < max_samples) {
@@ -331,10 +346,14 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
     stop_flag = 1;
     pthread_join(rx_tid, NULL);
 
+    qsort(qwait_ms_arr, recorded, sizeof(double), cmp_double_asc);
     qsort(fft_ms_arr, recorded, sizeof(double), cmp_double_asc);
     qsort(cfar_ms_arr, recorded, sizeof(double), cmp_double_asc);
     if (trt_recorded > 0U) {
         qsort(trt_ms_arr, trt_recorded, sizeof(double), cmp_double_asc);
+    }
+    if (gpio_recorded > 0U) {
+        qsort(gpio_us_arr, gpio_recorded, sizeof(double), cmp_double_asc);
     }
     qsort(gpu_ms_arr, recorded, sizeof(double), cmp_double_asc);
     qsort(e2e_ms_arr, recorded, sizeof(double), cmp_double_asc);
@@ -365,7 +384,11 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
         }
         printf("\n");
     }
-    printf("  Stage Latencies (ms) [p50 / p99 / p99.9]:\n");
+    printf("  Stage Latencies [p50 / p99 / p99.9]:\n");
+    printf("    Ring Queue Wait : %.4f / %.4f / %.4f ms\n",
+           percentile_sorted(qwait_ms_arr, recorded, 0.50),
+           percentile_sorted(qwait_ms_arr, recorded, 0.99),
+           percentile_sorted(qwait_ms_arr, recorded, 0.999));
     printf("    Window + cuFFT  : %.4f / %.4f / %.4f ms\n",
            percentile_sorted(fft_ms_arr, recorded, 0.50),
            percentile_sorted(fft_ms_arr, recorded, 0.99),
@@ -381,11 +404,22 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
                percentile_sorted(trt_ms_arr, trt_recorded, 0.999),
                trt_recorded);
     }
+    if (gpio_recorded > 0U) {
+        printf("    CFAR_HIT GPIO   : %.3f / %.3f / %.3f us (%zu %s pulses%s)\n",
+               percentile_sorted(gpio_us_arr, gpio_recorded, 0.50),
+               percentile_sorted(gpio_us_arr, gpio_recorded, 0.99),
+               percentile_sorted(gpio_us_arr, gpio_recorded, 0.999),
+               gpio_recorded,
+               hit_sink.is_chardev_v2 ? "gpio_v2 ioctl" : "file",
+               (gpio_recorded == max_samples && cfar_bursts > (uint64_t)max_samples)
+                   ? ", capped at sample buffer"
+                   : "");
+    }
     printf("    Total GPU exec  : %.4f / %.4f / %.4f ms\n",
            percentile_sorted(gpu_ms_arr, recorded, 0.50),
            percentile_sorted(gpu_ms_arr, recorded, 0.99),
            percentile_sorted(gpu_ms_arr, recorded, 0.999));
-    printf("    Host RX->GPIO   : %.4f / %.4f / %.4f ms (frame budget <= 1.6400 ms)\n",
+    printf("    Host RX->GPIO   : %.4f / %.4f / %.4f ms (Orin p99 budget <= 1.6400 ms)\n",
            percentile_sorted(e2e_ms_arr, recorded, 0.50),
            percentile_sorted(e2e_ms_arr, recorded, 0.99),
            percentile_sorted(e2e_ms_arr, recorded, 0.999));
@@ -399,9 +433,11 @@ static int run_live_udp_benchmark(uint16_t port, double stream_seconds, const ch
     uint64_t bad  = ring->bad_frames;
     uint64_t rx_n = ring->rx_valid_pkts;
 
+    free(qwait_ms_arr);
     free(fft_ms_arr);
     free(cfar_ms_arr);
     free(trt_ms_arr);
+    free(gpio_us_arr);
     free(gpu_ms_arr);
     free(e2e_ms_arr);
     close(wake_efd);

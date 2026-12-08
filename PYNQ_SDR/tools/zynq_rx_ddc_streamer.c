@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <math.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -98,11 +99,66 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--self-test") == 0) {
         return run_self_test();
     }
+
+    /* Extract optional --pulse-period-ms <T> and --pulse-on-ms <Ton> flags (#4 Step 4) */
+    double pulse_period_ms = 0.0;
+    double pulse_on_ms     = 0.0;
+    bool   has_period      = false;
+    bool   has_on          = false;
+    int    pos_argc        = 1;
+    char  *pos_argv[16];
+    pos_argv[0] = argv[0];
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--pulse-period-ms") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "ERROR: --pulse-period-ms requires a positive value in ms\n");
+                return 2;
+            }
+            char *ep = NULL;
+            errno = 0;
+            pulse_period_ms = strtod(argv[++i], &ep);
+            if (errno != 0 || ep == argv[i] || *ep != '\0' || !isfinite(pulse_period_ms) ||
+                pulse_period_ms < 1.0 || pulse_period_ms > 60000.0) {
+                fprintf(stderr, "ERROR: Invalid --pulse-period-ms '%s' (expected 1..60000 ms)\n",
+                        argv[i]);
+                return 2;
+            }
+            has_period = true;
+        } else if (strcmp(argv[i], "--pulse-on-ms") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "ERROR: --pulse-on-ms requires a positive value in ms\n");
+                return 2;
+            }
+            char *ep = NULL;
+            errno = 0;
+            pulse_on_ms = strtod(argv[++i], &ep);
+            if (errno != 0 || ep == argv[i] || *ep != '\0' || !isfinite(pulse_on_ms) ||
+                pulse_on_ms < 0.5 || pulse_on_ms > 60000.0) {
+                fprintf(stderr, "ERROR: Invalid --pulse-on-ms '%s' (expected 0.5..60000 ms)\n",
+                        argv[i]);
+                return 2;
+            }
+            has_on = true;
+        } else if (strncmp(argv[i], "--", 2) == 0) {
+            fprintf(stderr, "ERROR: Unknown option '%s'\n", argv[i]);
+            return 2;
+        } else if (pos_argc < 16) {
+            pos_argv[pos_argc++] = argv[i];
+        }
+    }
+    if (has_period != has_on || (has_period && pulse_on_ms >= pulse_period_ms)) {
+        fprintf(stderr,
+                "ERROR: Specify both --pulse-period-ms T and --pulse-on-ms Ton with 0.5 <= Ton < T\n");
+        return 2;
+    }
+    argc = pos_argc;
+    argv = pos_argv;
+
     if (argc < 4) {
         fprintf(stderr,
                 "Usage:\n"
                 "  %s --self-test\n"
-                "  %s <orin_ip> <port> <num_frames> [sdr_dev=/dev/pynq-sdr-ring] [ext_adc=0] [stim_inc1=0x38100000] [stim_inc2=0x27F80000]\n",
+                "  %s <orin_ip> <port> <num_frames> [sdr_dev=/dev/pynq-sdr-ring] [ext_adc=0] [stim_inc1=0x38100000] [stim_inc2=0x27F80000] [--pulse-period-ms T --pulse-on-ms Ton]\n",
                 argv[0], argv[0]);
         return 2;
     }
@@ -119,6 +175,10 @@ int main(int argc, char **argv) {
     uint64_t    max_frames = strtoull(argv[3], NULL, 0);
     const char *sdr_dev    = (argc > 4) ? argv[4] : "/dev/pynq-sdr-ring";
     bool        ext_adc    = (argc > 5) ? (strtoul(argv[5], NULL, 0) != 0UL) : false;
+    if (ext_adc && has_period) {
+        fprintf(stderr, "ERROR: --pulse-period-ms/--pulse-on-ms applies to internal DDS stimulus (ext_adc=0)\n");
+        return 2;
+    }
     uint32_t    stim_inc1  = 0x38100000U;
     uint32_t    stim_inc2  = 0x27F80000U;
     if (argc > 6) {
@@ -260,6 +320,16 @@ int main(int argc, char **argv) {
     printf("[ZYNQ-STREAMER] Started on %s (FCLK1=%" PRIu32 " Hz, ring=0x%08x+%zu KiB, PHC=/dev/ptp%d) -> %s:%u\n",
            sdr_dev, info.fclk1_hz, info.ring_phys_base, ring_bytes / 1024U,
            info.phc_index, dst_ip, dst_port);
+    const bool     pulsed_mode     = (!ext_adc && pulse_period_ms > 0.0 &&
+                                      pulse_on_ms > 0.0 && pulse_on_ms < pulse_period_ms);
+    const uint64_t pulse_period_ns = pulsed_mode ? (uint64_t)(pulse_period_ms * 1.0e6) : 0ULL;
+    const uint64_t pulse_on_ns     = pulsed_mode ? (uint64_t)(pulse_on_ms * 1.0e6) : 0ULL;
+    bool           pulse_is_on     = true;
+    uint64_t       pulse_toggles   = 0ULL;
+    if (pulsed_mode) {
+        printf("[ZYNQ-STREAMER] Pulsed RF burst mode: period=%.1f ms, on=%.1f ms (duty=%.1f%%)\n",
+               pulse_period_ms, pulse_on_ms, 100.0 * pulse_on_ms / pulse_period_ms);
+    }
 
     uint32_t rd_cnt        = 0U;
     uint64_t sent_tot      = 0ULL;
@@ -273,6 +343,16 @@ int main(int argc, char **argv) {
     uint64_t t_start_ns    = mono_ns();
 
     while (sent_tot < max_frames) {
+        if (pulsed_mode) {
+            uint64_t phase_ns = (mono_ns() - t_start_ns) % pulse_period_ns;
+            bool     want_on  = (phase_ns < pulse_on_ns);
+            if (want_on != pulse_is_on) {
+                (void)pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1, want_on ? stim_inc1 : 0x00000000U);
+                (void)pynq_sdr_app_wr32(sdr_fd, REG_CTRL,      want_on ? 0x00000017U : 0x00000003U);
+                pulse_is_on = want_on;
+                pulse_toggles++;
+            }
+        }
         struct pynq_sdr_ring_status st;
         if (ioctl(sdr_fd, PYNQ_SDR_IOC_GET_STATUS, &st) < 0) {
             perror("PYNQ_SDR_IOC_GET_STATUS");
@@ -383,9 +463,9 @@ int main(int argc, char **argv) {
     double mbps = (sec > 0.0) ? ((double)sent_tot * (double)FRAME_BYTES * 8.0 / (sec * 1e6)) : 0.0;
     printf("[ZYNQ-STREAMER] Sent %" PRIu64 " frames (%" PRIu64 " bytes) in %.3f s (%.3f Mbit/s)\n"
            "[ZYNQ-STREAMER] irq_count=%" PRIu64 ", seq_gaps=%" PRIu64 ", ring_overruns=%" PRIu64
-           ", bad_ptp=%" PRIu64 ", ptp_first=%" PRIu64 " ns, ptp_last=%" PRIu64 " ns\n",
+           ", bad_ptp=%" PRIu64 ", pulse_toggles=%" PRIu64 ", ptp_first=%" PRIu64 " ns, ptp_last=%" PRIu64 " ns\n",
            sent_tot, sent_tot * FRAME_BYTES, sec, mbps,
-           (uint64_t)st_end.irq_count, seq_gaps, ring_overruns, bad_ptp,
+           (uint64_t)st_end.irq_count, seq_gaps, ring_overruns, bad_ptp, pulse_toggles,
            first_ptp_ns, prev_ptp_ns);
 
     close(sock);

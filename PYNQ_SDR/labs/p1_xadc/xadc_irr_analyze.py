@@ -151,14 +151,24 @@ def evaluate_xadc_iq(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv_files", nargs="+", type=Path, help="Captured XADC CSV files")
-    parser.add_argument("--fs-pair", type=float, default=500000.0, help="Fallback pair sample rate (Hz)")
+    parser.add_argument("--fs-pair", type=float, default=675675.68, help="Fallback pair sample rate (Hz)")
+    parser.add_argument(
+        "--skew-us",
+        type=float,
+        default=2.70,
+        help="Single-SAR MUX skew in us (2.70 us for PS7 XADCIF f_INTOSC=9.63 MHz; 1.00 us for PL 26 MHz ADCCLK)",
+    )
     args = parser.parse_args()
 
-    print("| File | Tone (Hz) | Measured IRR (dB) | 1 us Skew Theory (dB) | DC I/Q (V) | Range (V) | Safe |")
+    skew_sec = args.skew_us * 1.0e-6
+    print(
+        f"| File | Tone (Hz) | Measured IRR (dB) | {args.skew_us:.2f} us Skew Theory (dB) "
+        "| DC I/Q (V) | Range (V) | Safe |"
+    )
     print("|---|---:|---:|---:|---|---|---|")
     for p in args.csv_files:
         ri, rq, t_ns = load_xadc_csv(p)
-        m = evaluate_xadc_iq(ri, rq, pair_rate_hz=args.fs_pair, t_ns=t_ns)
+        m = evaluate_xadc_iq(ri, rq, pair_rate_hz=args.fs_pair, skew_ref_sec=skew_sec, t_ns=t_ns)
         print(
             f"| {p.name} | {m.tone_freq_hz:.1f} | {m.irr_db:.2f} | {m.theory_seq_irr_db:.2f} | "
             f"{m.dc_v_i:.3f}/{m.dc_v_q:.3f} | {m.min_v:.3f}..{m.max_v:.3f} | "

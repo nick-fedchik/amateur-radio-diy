@@ -10,7 +10,7 @@
  *     at 500 kSPS/pair across 2/5/10/20 kHz to validate the IRR(f) analysis pipeline offline.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <dirent.h>
 #include <errno.h>
@@ -19,14 +19,20 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+
+#include "kmod/pynq_xadc_iq_uapi.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -425,6 +431,240 @@ static int capture_iio_xadc(const char *iio_sysfs_dir,
     return 0;
 }
 
+static int write_sysfs_string(const char *path, const char *val) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return -errno;
+    }
+    size_t len = strlen(val);
+    ssize_t nw = write(fd, val, len);
+    int saved = errno;
+    close(fd);
+    if (nw != (ssize_t)len) {
+        return (nw < 0) ? -saved : -EIO;
+    }
+    return 0;
+}
+
+static void try_autoload_kmod(void) {
+    if (access("/sys/bus/platform/drivers/pynq-xadc-iq", F_OK) == 0) {
+        return;
+    }
+    const char *candidates[] = {
+        "/tmp/pynq-xadc-iq.ko",
+        "/lib/modules/7.3.7/extra/pynq-xadc-iq.ko",
+        "kmod/pynq-xadc-iq.ko",
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        int fd = open(candidates[i], O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            (void)syscall(SYS_finit_module, fd, "", 0);
+            close(fd);
+            if (access("/sys/bus/platform/drivers/pynq-xadc-iq", F_OK) == 0) {
+                return;
+            }
+        }
+    }
+}
+
+static volatile sig_atomic_t g_need_iio_restore = 0;
+
+static void restore_iio_xadc_driver(void) {
+    (void)write_sysfs_string("/sys/bus/platform/drivers/pynq-xadc-iq/unbind", "f8007100.adc");
+    (void)write_sysfs_string("/sys/bus/platform/devices/f8007100.adc/driver_override", "\n");
+    (void)write_sysfs_string("/sys/bus/platform/drivers/xadc/bind", "f8007100.adc");
+    g_need_iio_restore = 0;
+}
+
+static void atexit_restore_iio(void) {
+    if (g_need_iio_restore) {
+        restore_iio_xadc_driver();
+    }
+}
+
+static void sig_restore_handler(int signo) {
+    if (g_need_iio_restore) {
+        restore_iio_xadc_driver();
+    }
+    _exit(128 + signo);
+}
+
+/*
+ * High-speed 675,675.68 SPS cycle-locked PS7 XADCIF capture (`pynq-xadc-iq.ko`):
+ *   - Zero `/dev/mem` (`CONFIG_IO_STRICT_DEVMEM=y` compliant).
+ *   - Temporarily binds `f8007100.adc` to `pynq-xadc-iq` via `driver_override` and
+ *     unconditionally restores `xilinx-xadc` (`iio:device0`) on exit or SIGINT/SIGTERM.
+ *   - Supports true UG480 `simultaneous` (`0x4000`, `0.00 us` dual-SAR skew) vs
+ *     `sequential` (`0x2000`, `~2.70 us` single-SAR MUX skew on internal osc) A/B comparison.
+ */
+static int capture_kmod_xadc(const char *csv_path,
+                             const char *mode_str,
+                             size_t num_pairs,
+                             uint32_t q_vaux) {
+    if (num_pairs < 4u || num_pairs > PYNQ_XADC_MAX_PAIRS) {
+        fprintf(stderr, "ERROR: num_pairs (%zu) must be in 4..%u\n",
+                num_pairs, PYNQ_XADC_MAX_PAIRS);
+        return 1;
+    }
+
+    uint32_t mode = PYNQ_XADC_MODE_SIMULTANEOUS;
+    if (mode_str && mode_str[0] != '\0') {
+        if (strcmp(mode_str, "simultaneous") == 0 || strcmp(mode_str, "sim") == 0) {
+            mode = PYNQ_XADC_MODE_SIMULTANEOUS;
+        } else if (strcmp(mode_str, "sequential") == 0 || strcmp(mode_str, "seq") == 0) {
+            mode = PYNQ_XADC_MODE_SEQUENTIAL;
+        } else {
+            fprintf(stderr, "ERROR: Unknown kmod mode '%s' (expected simultaneous|sequential)\n",
+                    mode_str);
+            return 2;
+        }
+    }
+    if (q_vaux == 1u || q_vaux > 15u ||
+        (mode == PYNQ_XADC_MODE_SIMULTANEOUS && q_vaux != 9u)) {
+        fprintf(stderr,
+                "ERROR: Invalid q_vaux=%u for mode '%s' (simultaneous requires 9; sequential allows 0,2..15)\n",
+                q_vaux, mode_str ? mode_str : "simultaneous");
+        return 2;
+    }
+
+    /* Pin capture thread to CPU1 when available so CPU0 continues servicing GbE/PTP/SSH */
+    long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus >= 2L) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(1, &mask);
+        (void)sched_setaffinity(0, sizeof(mask), &mask);
+    }
+
+    bool swapped_from_iio = false;
+    if (access(PYNQ_XADC_IQ_DEV_PATH, F_OK) != 0) {
+        try_autoload_kmod();
+        if (access("/sys/bus/platform/drivers/pynq-xadc-iq", F_OK) != 0) {
+            fprintf(stderr, "ERROR: pynq-xadc-iq.ko is not loaded (load /lib/modules/7.3.7/extra/pynq-xadc-iq.ko)\n");
+            return 1;
+        }
+        (void)atexit(atexit_restore_iio);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sig_restore_handler;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGINT, &sa, NULL);
+        (void)sigaction(SIGTERM, &sa, NULL);
+
+        g_need_iio_restore = 1;
+        swapped_from_iio   = true;
+        (void)write_sysfs_string("/sys/bus/platform/drivers/xadc/unbind", "f8007100.adc");
+        int rc = write_sysfs_string("/sys/bus/platform/devices/f8007100.adc/driver_override",
+                                    "pynq-xadc-iq");
+        if (rc == 0) {
+            rc = write_sysfs_string("/sys/bus/platform/drivers/pynq-xadc-iq/bind", "f8007100.adc");
+        }
+        if (rc != 0) {
+            fprintf(stderr, "ERROR: Failed to bind f8007100.adc to pynq-xadc-iq (%s)\n",
+                    strerror(-rc));
+            restore_iio_xadc_driver();
+            return 1;
+        }
+    }
+
+    int ret = 1;
+    int fd  = open(PYNQ_XADC_IQ_DEV_PATH, O_RDWR | O_CLOEXEC);
+    struct pynq_xadc_iq_sample *samples = NULL;
+    if (fd < 0) {
+        fprintf(stderr, "ERROR: open(%s): %s\n", PYNQ_XADC_IQ_DEV_PATH, strerror(errno));
+        goto cleanup;
+    }
+
+    samples = (struct pynq_xadc_iq_sample *)calloc(num_pairs, sizeof(*samples));
+    if (!samples) {
+        fprintf(stderr, "ERROR: calloc(%zu) failed\n", num_pairs);
+        goto cleanup;
+    }
+
+    struct pynq_xadc_iq_capture_req req;
+    memset(&req, 0, sizeof(req));
+    req.mode             = mode;
+    req.num_pairs        = (uint32_t)num_pairs;
+    req.q_vaux           = q_vaux;
+    req.user_samples_ptr = (uint64_t)(uintptr_t)samples;
+
+    if (ioctl(fd, PYNQ_XADC_IQ_IOC_CAPTURE, &req) != 0) {
+        fprintf(stderr, "ERROR: ioctl(PYNQ_XADC_IQ_IOC_CAPTURE): %s\n", strerror(errno));
+        goto cleanup;
+    }
+
+    close(fd);
+    fd = -1;
+    if (swapped_from_iio) {
+        restore_iio_xadc_driver();
+        swapped_from_iio = false;
+    }
+
+    FILE *fp = fopen(csv_path, "w");
+    if (!fp) {
+        fprintf(stderr, "ERROR: fopen(%s): %s\n", csv_path, strerror(errno));
+        goto cleanup;
+    }
+    fprintf(fp, "sample_idx,t_ns,raw_i12,raw_q12\n");
+
+    double hw_rate_hz = (req.dclk_hz > 0u && req.pair_dclk_cycles > 0u)
+                            ? ((double)req.dclk_hz / (double)req.pair_dclk_cycles)
+                            : 675675.6756756756;
+    double   sum_i = 0.0, sum_q = 0.0;
+    uint16_t min_c = 4095u, max_c = 0u;
+    for (size_t n = 0; n < num_pairs; ++n) {
+        uint64_t t_ns = (uint64_t)llround(((double)n * 1.0e9) / hw_rate_hz);
+        uint16_t ci   = samples[n].raw_i12;
+        uint16_t cq   = samples[n].raw_q12;
+        fprintf(fp, "%zu,%" PRIu64 ",%" PRIu16 ",%" PRIu16 "\n", n, t_ns, ci, cq);
+        sum_i += (double)ci;
+        sum_q += (double)cq;
+        if (ci < min_c) min_c = ci;
+        if (cq < min_c) min_c = cq;
+        if (ci > max_c) max_c = ci;
+        if (cq > max_c) max_c = cq;
+    }
+    if (ferror(fp) || fclose(fp) != 0) {
+        fprintf(stderr, "ERROR: failed writing CSV '%s'\n", csv_path);
+        goto cleanup;
+    }
+
+    double wall_sps  = (req.elapsed_ns > 0ULL)
+                           ? ((double)num_pairs * 1.0e9 / (double)req.elapsed_ns)
+                           : 0.0;
+    double die_c     = ((double)req.reg_temp_raw * 503.975 / 4096.0) - 273.15;
+    double mean_i_mv = (sum_i / (double)num_pairs) * (1000.0 / 4095.0);
+    double mean_q_mv = (sum_q / (double)num_pairs) * (1000.0 / 4095.0);
+    double min_mv    = (double)min_c * (1000.0 / 4095.0);
+    double max_mv    = (double)max_c * (1000.0 / 4095.0);
+
+    printf("[XADC-KMOD] Mode=%s | VAUX1+VAUX%u | N=%zu -> %s\n"
+           "[XADC-KMOD] DCLK=%u Hz, pair_cycles=%u, hw_rate=%.2f SPS, wall_rate=%.2f SPS (%.3f ms)\n"
+           "[XADC-KMOD] torn_pairs=%u, sync_events=%u, fifo_underruns=%u, die_temp=%.2f C\n"
+           "[XADC-KMOD] DRP CONF1=0x%04x CONF2=0x%04x SEQ00=0x%04x SEQ01=0x%04x\n"
+           "[XADC-KMOD] Bias I=%.2f mV, Q=%.2f mV | swing=[%.2f .. %.2f] mV\n",
+           (mode == PYNQ_XADC_MODE_SIMULTANEOUS)
+               ? "SIMULTANEOUS (0x4000, 0.00 us dual-SAR)"
+               : "SEQUENTIAL (0x2000, ~2.70 us single-SAR MUX skew)",
+           q_vaux, num_pairs, csv_path,
+           req.dclk_hz, req.pair_dclk_cycles, hw_rate_hz, wall_sps, (double)req.elapsed_ns / 1.0e6,
+           req.torn_pairs, req.sync_events, req.fifo_underruns, die_c,
+           req.reg_conf1, req.reg_conf2, req.reg_seq00, req.reg_seq01,
+           mean_i_mv, mean_q_mv, min_mv, max_mv);
+
+    ret = 0;
+
+cleanup:
+    free(samples);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (swapped_from_iio) {
+        restore_iio_xadc_driver();
+    }
+    return ret;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--self-test") == 0) {
         if (run_tow_register_unit_test() != 0) {
@@ -444,6 +684,34 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (argc >= 3 && strcmp(argv[1], "--kmod") == 0) {
+        const char *out_csv  = argv[2];
+        const char *mode_str = (argc > 3) ? argv[3] : "simultaneous";
+        size_t      npairs   = 16384u;
+        uint32_t    q_vaux   = 9u;
+        if (argc > 4) {
+            char *endp = NULL;
+            errno = 0;
+            unsigned long long v = strtoull(argv[4], &endp, 0);
+            if (errno != 0 || endp == argv[4] || *endp != '\0') {
+                fprintf(stderr, "ERROR: Invalid num_pairs '%s'\n", argv[4]);
+                return 2;
+            }
+            npairs = (size_t)v;
+        }
+        if (argc > 5) {
+            char *endp = NULL;
+            errno = 0;
+            unsigned long qv = strtoul(argv[5], &endp, 0);
+            if (errno != 0 || endp == argv[5] || *endp != '\0' || qv > 15UL) {
+                fprintf(stderr, "ERROR: Invalid q_vaux '%s'\n", argv[5]);
+                return 2;
+            }
+            q_vaux = (uint32_t)qv;
+        }
+        return capture_kmod_xadc(out_csv, mode_str, npairs, q_vaux);
+    }
+
     if (argc >= 3 && strcmp(argv[1], "--iio") == 0) {
         const char *out_csv = argv[2];
         size_t      npairs  = (argc > 3) ? (size_t)strtoull(argv[3], NULL, 0) : 4096u;
@@ -455,7 +723,8 @@ int main(int argc, char **argv) {
     fprintf(stderr,
             "Usage:\n"
             "  %s --self-test [seq_csv] [sim_csv] [freq_hz]\n"
+            "  %s --kmod <out.csv> [simultaneous|sequential] [num_pairs=16384] [q_vaux=9]\n"
             "  %s --iio <out.csv> [num_pairs=4096] [iio_sysfs=/sys/bus/iio/devices/iio:device0] [q_chan=vaux9|vaux6]\n",
-            argv[0], argv[0]);
+            argv[0], argv[0], argv[0]);
     return 2;
 }
