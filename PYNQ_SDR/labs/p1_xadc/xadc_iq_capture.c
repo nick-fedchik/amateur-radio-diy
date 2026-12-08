@@ -298,29 +298,47 @@ static double read_sysfs_double(const char *dir, const char *attr, double fallba
 
 /*
  * Linux IIO capture (`CONFIG_IO_STRICT_DEVMEM=y` compliant, zero `/dev/mem`):
- * Discovers `in_voltage*_vaux1_raw` (ChipKit A0) and `in_voltage*_vaux9_raw` (ChipKit A1)
+ * Discovers `in_voltage*_vaux1_raw` (ChipKit A0) and a selectable Q channel —
+ * by default `vaux9` (ChipKit A1, paired `ADC-A + ADC-B` channel in `xilinx-xadc-core.c`)
+ * or e.g. `vaux6` (ChipKit A2, lower-bank `ADC-A` sequential MUX channel) —
  * on Yocto Linux 7.3.7 PREEMPT_RT (`xlnx,zynq-xadc-1.00.a` or `xlnx,axi-xadc-1.00.a` with
  * Bank 35 RIOB33 analog pass-transistors enabled in frames 0x24a6/0x24a7).
  */
 static int capture_iio_xadc(const char *iio_sysfs_dir,
+                            const char *q_chan_name,
                             size_t num_pairs,
                             const char *csv_path) {
     if (num_pairs == 0u) {
         fprintf(stderr, "ERROR: num_pairs must be >= 1\n");
         return 1;
     }
-    char vaux1_path[PATH_MAX];
-    char vaux9_path[PATH_MAX];
-    if (find_iio_vaux_attr(iio_sysfs_dir, "_vaux1_raw", vaux1_path, sizeof(vaux1_path)) < 0 ||
-        find_iio_vaux_attr(iio_sysfs_dir, "_vaux9_raw", vaux9_path, sizeof(vaux9_path)) < 0) {
-        fprintf(stderr, "ERROR: Could not locate VAUX1/VAUX9 IIO channels under %s\n", iio_sysfs_dir);
+    if (!q_chan_name || q_chan_name[0] == '\0') {
+        q_chan_name = "vaux9";
+    }
+    if (strcmp(q_chan_name, "vaux1") == 0) {
+        fprintf(stderr, "ERROR: Q channel cannot be 'vaux1' (already used as I channel; use vaux9 or vaux6)\n");
+        return 2;
+    }
+    char q_suffix[64];
+    int sw = snprintf(q_suffix, sizeof(q_suffix), "_%s_raw", q_chan_name);
+    if (sw <= 0 || (size_t)sw >= sizeof(q_suffix)) {
+        fprintf(stderr, "ERROR: Invalid Q channel name '%s'\n", q_chan_name);
         return 1;
     }
 
-    int fd_i = open(vaux1_path, O_RDONLY | O_CLOEXEC);
-    int fd_q = open(vaux9_path, O_RDONLY | O_CLOEXEC);
+    char vaux_i_path[PATH_MAX];
+    char vaux_q_path[PATH_MAX];
+    if (find_iio_vaux_attr(iio_sysfs_dir, "_vaux1_raw", vaux_i_path, sizeof(vaux_i_path)) < 0 ||
+        find_iio_vaux_attr(iio_sysfs_dir, q_suffix, vaux_q_path, sizeof(vaux_q_path)) < 0) {
+        fprintf(stderr, "ERROR: Could not locate vaux1/%s IIO channels under %s\n",
+                q_chan_name, iio_sysfs_dir);
+        return 1;
+    }
+
+    int fd_i = open(vaux_i_path, O_RDONLY | O_CLOEXEC);
+    int fd_q = open(vaux_q_path, O_RDONLY | O_CLOEXEC);
     if (fd_i < 0 || fd_q < 0) {
-        fprintf(stderr, "ERROR: open(%s / %s): %s\n", vaux1_path, vaux9_path, strerror(errno));
+        fprintf(stderr, "ERROR: open(%s / %s): %s\n", vaux_i_path, vaux_q_path, strerror(errno));
         if (fd_i >= 0) close(fd_i);
         if (fd_q >= 0) close(fd_q);
         return 1;
@@ -345,12 +363,21 @@ static int capture_iio_xadc(const char *iio_sysfs_dir,
     double t_scl    = read_sysfs_double(iio_sysfs_dir, "in_temp0_scale", 123.040771484);
     double die_c    = (t_raw + t_off) * t_scl / 1000.0;
 
+    char scan_dir[PATH_MAX];
+    snprintf(scan_dir, sizeof(scan_dir), "%s/scan_elements", iio_sysfs_dir);
+    bool has_iio_kfifo = (access(scan_dir, R_OK) == 0);
+    const char *pairing_mode = (strcmp(q_chan_name, "vaux9") == 0)
+                                   ? "A0+A1 paired (ADC-A vaux1 + ADC-B vaux9)"
+                                   : ((strcmp(q_chan_name, "vaux6") == 0)
+                                      ? "A0+A2 single-ADC MUX (ADC-A sequential)"
+                                      : "custom VAUX pair (sysfs sequential)");
+
     uint64_t t0_ns = xadc_monotonic_ns();
     for (size_t n = 0; n < num_pairs; ++n) {
         uint16_t ci = 0u, cq = 0u;
         uint64_t ts = xadc_monotonic_ns();
         if (pread_u12(fd_i, &ci) < 0 || pread_u12(fd_q, &cq) < 0) {
-            fprintf(stderr, "ERROR: pread(VAUX1/VAUX9) failed at sample %zu\n", n);
+            fprintf(stderr, "ERROR: pread(vaux1/%s) failed at sample %zu\n", q_chan_name, n);
             free(buf_t);
             free(buf_i);
             free(buf_q);
@@ -386,10 +413,11 @@ static int capture_iio_xadc(const char *iio_sysfs_dir,
     double mean_i_mv = (sum_i / (double)num_pairs) * scale_mv;
     double mean_q_mv = (sum_q / (double)num_pairs) * scale_mv;
     double eff_sps   = (dt_ns > 0ULL) ? ((double)num_pairs * 1.0e9 / (double)dt_ns) : 0.0;
-    printf("[XADC-IIO] Captured %zu VAUX1/VAUX9 pairs via %s -> %s\n"
+    printf("[XADC-IIO] Captured %zu vaux1/%s pairs (%s, kfifo=%s) via %s -> %s\n"
            "[XADC-IIO] ADC fs=%.0f Hz, sysfs pair rate=%.1f SPS, die_temp=%.2f C, "
-           "mean(VAUX1)=%.2f mV, mean(VAUX9)=%.2f mV\n",
-           num_pairs, iio_sysfs_dir, csv_path, fs_hz, eff_sps, die_c, mean_i_mv, mean_q_mv);
+           "mean(vaux1)=%.2f mV, mean(%s)=%.2f mV\n",
+           num_pairs, q_chan_name, pairing_mode, has_iio_kfifo ? "yes" : "ps7-devc-sysfs",
+           iio_sysfs_dir, csv_path, fs_hz, eff_sps, die_c, mean_i_mv, q_chan_name, mean_q_mv);
 
     free(buf_t);
     free(buf_i);
@@ -420,13 +448,14 @@ int main(int argc, char **argv) {
         const char *out_csv = argv[2];
         size_t      npairs  = (argc > 3) ? (size_t)strtoull(argv[3], NULL, 0) : 4096u;
         const char *iio_dir = (argc > 4) ? argv[4] : "/sys/bus/iio/devices/iio:device0";
-        return capture_iio_xadc(iio_dir, npairs, out_csv);
+        const char *q_chan  = (argc > 5) ? argv[5] : "vaux9";
+        return capture_iio_xadc(iio_dir, q_chan, npairs, out_csv);
     }
 
     fprintf(stderr,
             "Usage:\n"
             "  %s --self-test [seq_csv] [sim_csv] [freq_hz]\n"
-            "  %s --iio <out.csv> [num_pairs=4096] [iio_sysfs=/sys/bus/iio/devices/iio:device0]\n",
+            "  %s --iio <out.csv> [num_pairs=4096] [iio_sysfs=/sys/bus/iio/devices/iio:device0] [q_chan=vaux9|vaux6]\n",
             argv[0], argv[0]);
     return 2;
 }

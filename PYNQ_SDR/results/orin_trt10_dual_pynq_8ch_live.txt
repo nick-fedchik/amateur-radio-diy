@@ -1,0 +1,109 @@
+# Live Dual-PYNQ (pynq1 + pynq2 -> Jetson AGX Orin) 8-Channel DDC + PTPv2 + TensorRT 10.3 FP16 AMC Verification
+
+Date: 2026-12-08
+Nodes:
+  - pynq1 (192.168.68.81): Digilent PYNQ-Z1, Yocto Linux 7.3.7 #1 SMP PREEMPT_RT, OpenXC7 rx_ddc_udp.bin (Fmax = 84.03 MHz vs 65.00 MHz), PTPv2 Grandmaster (/dev/ptp0 Q5.27 PHC)
+  - pynq2 (192.168.68.69): Digilent PYNQ-Z1, Yocto Linux 7.3.7 #1 SMP PREEMPT_RT, OpenXC7 rx_ddc_udp.bin (Fmax = 84.03 MHz vs 65.00 MHz), PTPv2 Follower (/dev/ptp0 Q5.27 PHC)
+  - jetson (192.168.68.68): NVIDIA Jetson AGX Orin 64GB Developer Kit, JetPack R36.4.7, CUDA 12.6 (sm_87), TensorRT 10.3.0, MODE_50W + jetson_clocks (GPU locked @ 816 MHz, EMC @ 3199 MHz)
+
+---
+
+## 1. 2D CA-CFAR (10^7 AWGN Cells) + TensorRT 10.3 FP16 6-Class 1D-ResNet AMC Benchmark (SNR = 12 dB)
+
+```text
+=== 2D CA-CFAR AWGN Statistical Calibration ===
+  Window geometry  : Outer 15x27 (405) - Guard 5x7 (35) => N_train = 370
+  Target P_fa      : 1.000e-05 (analytical alpha = 11.693916 = +10.68 dB)
+  Evaluated cells  : 10133504 (>= 10^7 requirement)
+  False alarms     : 101 (expected 101.34 +- 4*sigma=40.27, |z|=0.03)
+  Empirical P_fa   : 9.967e-06
+  Target detection : 200 / 200 (+16 dB isolated point targets)
+  GPU SAT kernel   : 10.779 ms for 10133504 cells (0.94 Gcells/s)
+[CFAR-AWGN] PASS
+
+=== TensorRT 10 FP16 6-Class 1D-ResNet AMC Validation (SNR = 12 dB) ===
+  True \ Pred |    CW    AM   NFM  QPSK  FHSS   LFM
+  ------------+------------------------------------
+           CW |   100     0     0     0     0     0
+           AM |     0   100     0     0     0     0
+          NFM |     0     0   100     0     0     0
+         QPSK |     0     0     0   100     0     0
+         FHSS |     0     0     1     0    99     0
+          LFM |     0     0     0     0     0   100
+  Overall Accuracy  : 99.83% (599 / 600 bursts @ 12 dB SNR)
+  TRT FP16 Latency  : 0.1613 / 0.1941 / 0.2069 ms [p50 / p99 / p99.9]
+[TRT-AMC] PASS
+```
+Note: Under dynamic DVFS (`GPU CurrentFreq = 306 MHz`), standalone TensorRT FP16 latency is `0.3510 / 0.3712 / 0.3853 ms` `[p50 / p99 / p99.9]`; locking `jetson_clocks` (`816 MHz`) cuts standalone latency to `0.1613 ms` (`p50`) and live in-stream pipelined `enqueueV3` latency to `0.1364 ms` (`p50`).
+
+---
+
+## 2. IEEE 1588 PTPv2 + Q5.27 FPGA PHC Synchronization (`pynq1` GM <-> `pynq2` Follower)
+
+```text
+# pynq1 (Grandmaster 9e5c1a.fffe.8abf53):
+ptp4l[39310.126]: selected local clock 9e5c1a.fffe.8abf53 as best master
+ptp4l[39310.126]: port 1 (eth0): assuming the grand master role
+phc2sys[39316.225]: /dev/ptp0 sys offset       -12 s2 freq   +1195 delay   1354
+
+# pynq2 (Follower b20870.fffe.4839df locked in s2):
+ptp4l[39315.440]: selected best master clock 9e5c1a.fffe.8abf53
+ptp4l[39364.450]: master offset       5123 s2 freq  -11536 path delay    125474
+phc2sys[39365.633]: /dev/ptp0 sys offset     -1902 s2 freq  -12857 delay   1347
+```
+
+---
+
+## 3. Simultaneous Dual-Board 8-Channel Live Stream (`2 x 30,000 = 60,000` Frames, `65.27 Mbit/s`)
+
+```text
+# Node[0] pynq1 (192.168.68.81):
+[ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.68:5004
+[ZYNQ-STREAMER] Sent 30000 frames (123360000 bytes) in 30.241 s (32.634 Mbit/s)
+[ZYNQ-STREAMER] irq_count=7875, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796757652138395840 ns, ptp_last=1796757682376224797 ns
+
+# Node[1] pynq2 (192.168.68.69):
+[ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.68:5004
+[ZYNQ-STREAMER] Sent 30000 frames (123360000 bytes) in 30.240 s (32.635 Mbit/s)
+[ZYNQ-STREAMER] irq_count=7875, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796757652193938012 ns, ptp_last=1796757682431555742 ns
+
+# Receiver jetson (192.168.68.68):
+=== Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR + TensorRT FP16 AMC Live Stream Report ===
+  Active SDR nodes  : 2 (8 total DDC channels)
+    Node[0] 192.168.68.81  :34645 -> rx=30000 frames, lost=0
+    Node[1] 192.168.68.69  :60635 -> rx=30000 frames, lost=0
+  Valid SDR3 frames : 60000 (processed on GPU: 60000)
+  Lost UDP frames   : 0 | Ring overruns: 0
+  Malformed frames  : 0
+  L1 wake frames    : 60000 | CFAR hit frames: 59972
+  AMC Classifications: CW=59972 AM=0 NFM=0 QPSK=0 FHSS=0 LFM=0
+  Stage Latencies (ms) [p50 / p99 / p99.9]:
+    Window + cuFFT  : 0.0263 / 0.0369 / 0.0704 ms
+    2D CA-CFAR SAT  : 0.1249 / 0.1420 / 0.1836 ms
+    TensorRT FP16   : 0.1364 / 0.1385 / 0.1427 ms (59972 enqueueV3 calls)
+    Total GPU exec  : 0.2867 / 0.3148 / 0.3508 ms
+    Host RX->GPIO   : 1.3639 / 2.9393 / 3.2753 ms (frame budget <= 1.6400 ms)
+    2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+[STREAM] PASS (0 lost packets, 0 ring overruns)
+```
+
+---
+
+## 4. Bank 35 XADC `A0+A1` (`vaux1/vaux9` Simultaneous) vs `A0+A2` (`vaux1/vaux6` Sequential) & Stock Restoration
+
+```text
+# pynq1:
+[XADC-IIO] Captured 2048 vaux1/vaux9 pairs (A0+A1 paired (ADC-A vaux1 + ADC-B vaux9), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_a0_a1.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=8309.0 SPS, die_temp=42.20 C, mean(vaux1)=0.00 mV, mean(vaux9)=6.28 mV
+[XADC-IIO] Captured 2048 vaux1/vaux6 pairs (single-ADC MUX (ADC-A sequential), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_a0_a2.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=8442.1 SPS, die_temp=42.57 C, mean(vaux1)=0.00 mV, mean(vaux6)=0.00 mV
+
+# pynq2:
+[XADC-IIO] Captured 2048 vaux1/vaux9 pairs (A0+A1 paired (ADC-A vaux1 + ADC-B vaux9), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_a0_a1.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=8321.7 SPS, die_temp=45.77 C, mean(vaux1)=3.71 mV, mean(vaux9)=1.47 mV
+[XADC-IIO] Captured 2048 vaux1/vaux6 pairs (single-ADC MUX (ADC-A sequential), kfifo=ps7-devc-sysfs) via /sys/bus/iio/devices/iio:device0 -> /tmp/xadc_a0_a2.csv
+[XADC-IIO] ADC fs=961538 Hz, sysfs pair rate=9534.9 SPS, die_temp=45.89 C, mean(vaux1)=3.71 mV, mean(vaux6)=3.66 mV
+
+# Stock pynq-z1-sdr.bin verification after restoration on both boards:
+PASS: DIY FPGA SDR stack (65 MHz FCLK1 + 64-bit S_AXI_HP0 mmap + IRQ_F2P[1] + PHC + VAUX1/9) verified!
+```

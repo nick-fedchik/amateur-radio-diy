@@ -59,13 +59,173 @@ int orin_open_udp_rx_socket(const char *bind_ip, uint16_t port, int rcvbuf_bytes
     return fd;
 }
 
+static int find_or_alloc_node(orin_rx_tracker_t *tr, uint32_t ip_be, uint16_t port_be) {
+    const bool is_loopback = (ip_be == htonl(INADDR_LOOPBACK));
+    for (uint32_t k = 0; k < tr->num_active_nodes; k++) {
+        if (!tr->nodes[k].active || tr->nodes[k].src_ipv4_be != ip_be) {
+            continue;
+        }
+        if (!is_loopback && tr->nodes[k].src_port_be != port_be) {
+            /* Streamer restarted on this physical board with a new ephemeral UDP port */
+            tr->nodes[k].src_port_be = port_be;
+            tr->nodes[k].seq_init    = false;
+            return (int)k;
+        }
+        if (tr->nodes[k].src_port_be == port_be) {
+            return (int)k;
+        }
+    }
+    if (tr->num_active_nodes >= SDR3_MAX_NODES) {
+        return -1;
+    }
+    uint32_t nid = tr->num_active_nodes++;
+    memset(&tr->nodes[nid], 0, sizeof(tr->nodes[nid]));
+    tr->nodes[nid].src_ipv4_be = ip_be;
+    tr->nodes[nid].src_port_be = port_be;
+    tr->nodes[nid].active      = true;
+    return (int)nid;
+}
+
+int orin_ingest_batch_multi(int rx_fd, int wake_efd, orin_zero_copy_ring_t *ring,
+                            orin_rx_tracker_t *tracker) {
+    struct mmsghdr     msgs[SDR3_BATCH_PKTS];
+    struct iovec       iovs[SDR3_BATCH_PKTS];
+    struct sockaddr_in src_addrs[SDR3_BATCH_PKTS];
+    struct sockaddr_in drop_src;
+    sdr3_udp_frame_t   drop_scratch;
+
+    /* Reserve 2 guard slots between producer and GPU consumer */
+    const uint64_t usable_slots = SDR3_RING_SLOTS - 2ULL;
+    uint64_t base_wr = __atomic_load_n(&ring->wr_idx, __ATOMIC_RELAXED);
+    uint64_t cur_rd  = __atomic_load_n(&ring->rd_idx, __ATOMIC_ACQUIRE);
+    uint64_t used    = (base_wr >= cur_rd) ? (base_wr - cur_rd) : 0ULL;
+    uint64_t free_sl = (used < usable_slots) ? (usable_slots - used) : 0ULL;
+
+    size_t req_pkts = SDR3_BATCH_PKTS;
+    bool   dropping = false;
+    if (free_sl == 0ULL) {
+        req_pkts = 1U;
+        dropping = true;
+    } else if (free_sl < req_pkts) {
+        req_pkts = (size_t)free_sl;
+    }
+
+    memset(msgs, 0, sizeof(msgs));
+    memset(src_addrs, 0, sizeof(src_addrs));
+    memset(&drop_src, 0, sizeof(drop_src));
+    for (size_t i = 0; i < req_pkts; i++) {
+        sdr3_udp_frame_t *dst = dropping ? &drop_scratch
+                                         : &ring->slots[(base_wr + i) % SDR3_RING_SLOTS].pkt;
+        iovs[i].iov_base            = dst;
+        iovs[i].iov_len             = sizeof(*dst);
+        msgs[i].msg_hdr.msg_iov     = &iovs[i];
+        msgs[i].msg_hdr.msg_iovlen  = 1U;
+        msgs[i].msg_hdr.msg_name    = dropping ? (void *)&drop_src : (void *)&src_addrs[i];
+        msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_in);
+    }
+
+    int n = recvmmsg(rx_fd, msgs, (unsigned int)req_pkts, MSG_WAITFORONE, NULL);
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            return 0;
+        }
+        return -1;
+    }
+
+    if (dropping) {
+        for (int i = 0; i < n; i++) {
+            bool trunc = (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0;
+            if (trunc || msgs[i].msg_len != SDR3_FRAME_BYTES || drop_scratch.magic != SDR3_MAGIC) {
+                ring->bad_frames++;
+                continue;
+            }
+            int nid = find_or_alloc_node(tracker, drop_src.sin_addr.s_addr, drop_src.sin_port);
+            if (nid < 0) {
+                ring->bad_frames++;
+                continue;
+            }
+            orin_node_state_t *st = &tracker->nodes[nid];
+            if (st->seq_init && drop_scratch.seq_id != st->exp_seq) {
+                uint16_t gap = (uint16_t)(drop_scratch.seq_id - st->exp_seq);
+                if (gap < 0x8000U) {
+                    st->lost_pkts     += gap;
+                    ring->lost_frames += gap;
+                }
+            }
+            if (!st->seq_init || (uint16_t)(drop_scratch.seq_id - st->exp_seq) < 0x8000U) {
+                st->seq_init = true;
+                st->exp_seq  = (uint16_t)(drop_scratch.seq_id + 1U);
+            }
+            ring->ring_overruns++;
+        }
+        return 0;
+    }
+
+    uint64_t now_ns    = orin_monotonic_raw_ns();
+    uint64_t valid_cnt = 0;
+
+    for (int i = 0; i < n; i++) {
+        sdr3_udp_frame_t *rx = &ring->slots[(base_wr + (uint64_t)i) % SDR3_RING_SLOTS].pkt;
+        bool trunc = (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) != 0;
+        if (trunc || msgs[i].msg_len != SDR3_FRAME_BYTES || rx->magic != SDR3_MAGIC) {
+            ring->bad_frames++;
+            continue;
+        }
+        int nid = find_or_alloc_node(tracker, src_addrs[i].sin_addr.s_addr, src_addrs[i].sin_port);
+        if (nid < 0) {
+            ring->bad_frames++;
+            continue;
+        }
+        orin_node_state_t *st = &tracker->nodes[nid];
+        if (st->seq_init && rx->seq_id != st->exp_seq) {
+            uint16_t gap = (uint16_t)(rx->seq_id - st->exp_seq);
+            if (gap >= 0x8000U) {
+                /* Out-of-order late/duplicate frame: skip so Welch 50% overlap stays monotonic */
+                continue;
+            }
+            st->lost_pkts     += gap;
+            ring->lost_frames += gap;
+            st->exp_seq        = (uint16_t)(rx->seq_id + 1U);
+        } else {
+            st->seq_init = true;
+            st->exp_seq  = (uint16_t)(rx->seq_id + 1U);
+        }
+        st->rx_pkts++;
+        if (rx->wake_mask != 0U) {
+            ring->wake_events++;
+        }
+
+        uint64_t dst_idx = (base_wr + valid_cnt) % SDR3_RING_SLOTS;
+        if ((uint64_t)i != valid_cnt) {
+            ring->slots[dst_idx].pkt = *rx;
+        }
+        ring->slots[dst_idx].src_ipv4_be = src_addrs[i].sin_addr.s_addr;
+        ring->slots[dst_idx].src_port_be = src_addrs[i].sin_port;
+        ring->slots[dst_idx].node_id     = (uint8_t)nid;
+        ring->slots[dst_idx].reserved0   = 0U;
+        ring->rx_mono_ns[dst_idx]        = now_ns;
+        ring->rx_valid_pkts++;
+        valid_cnt++;
+    }
+
+    if (valid_cnt > 0U) {
+        __atomic_store_n(&ring->wr_idx, base_wr + valid_cnt, __ATOMIC_RELEASE);
+        if (wake_efd >= 0) {
+            uint64_t inc = 1ULL;
+            ssize_t  wr  = write(wake_efd, &inc, sizeof(inc));
+            (void)wr;
+        }
+    }
+    return (int)valid_cnt;
+}
+
 int orin_ingest_batch(int rx_fd, int wake_efd, orin_zero_copy_ring_t *ring,
                       uint16_t *exp_seq, bool *seq_init) {
-    struct mmsghdr msgs[SDR3_BATCH_PKTS];
-    struct iovec   iovs[SDR3_BATCH_PKTS];
+    /* Legacy single-sender wrapper */
+    struct mmsghdr   msgs[SDR3_BATCH_PKTS];
+    struct iovec     iovs[SDR3_BATCH_PKTS];
     sdr3_udp_frame_t drop_scratch;
 
-    /* Reserve 2 guard slots so GPU 50% overlap reader on (rd_idx - 1) is never overwritten */
     const uint64_t usable_slots = SDR3_RING_SLOTS - 2ULL;
     uint64_t base_wr = __atomic_load_n(&ring->wr_idx, __ATOMIC_RELAXED);
     uint64_t cur_rd  = __atomic_load_n(&ring->rd_idx, __ATOMIC_ACQUIRE);
@@ -85,8 +245,8 @@ int orin_ingest_batch(int rx_fd, int wake_efd, orin_zero_copy_ring_t *ring,
     for (size_t i = 0; i < req_pkts; i++) {
         sdr3_udp_frame_t *dst = dropping ? &drop_scratch
                                          : &ring->slots[(base_wr + i) % SDR3_RING_SLOTS].pkt;
-        iovs[i].iov_base          = dst;
-        iovs[i].iov_len           = sizeof(*dst);
+        iovs[i].iov_base           = dst;
+        iovs[i].iov_len            = sizeof(*dst);
         msgs[i].msg_hdr.msg_iov    = &iovs[i];
         msgs[i].msg_hdr.msg_iovlen = 1U;
     }
@@ -134,7 +294,6 @@ int orin_ingest_batch(int rx_fd, int wake_efd, orin_zero_copy_ring_t *ring,
         if (*seq_init && rx->seq_id != *exp_seq) {
             uint16_t gap = (uint16_t)(rx->seq_id - *exp_seq);
             if (gap >= 0x8000U) {
-                /* Out-of-order late/duplicate frame: skip so Welch 50% overlap stays monotonic */
                 continue;
             }
             ring->lost_frames += gap;
@@ -151,7 +310,8 @@ int orin_ingest_batch(int rx_fd, int wake_efd, orin_zero_copy_ring_t *ring,
         if ((uint64_t)i != valid_cnt) {
             ring->slots[dst_slot].pkt = *rx;
         }
-        ring->rx_mono_ns[dst_slot] = now_ns;
+        ring->slots[dst_slot].node_id = 0U;
+        ring->rx_mono_ns[dst_slot]    = now_ns;
         ring->rx_valid_pkts++;
         valid_cnt++;
     }

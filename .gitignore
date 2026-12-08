@@ -11,16 +11,20 @@ fp-info-cache
 *-erc.rpt
 *.pdf
 
-# HDL / C / CUDA build outputs
+# HDL / C / CUDA / TensorRT build outputs
 *.vvp
 *.vcd
 *.o
 *.out
+*.engine
+PYNQ_SDR/host_orin/amc_eval_*.npz
 PYNQ_SDR/host_orin/orin_pipeline_bench
 PYNQ_SDR/host_orin/orin_sdr3_tx_sim
 PYNQ_SDR/labs/p1_xadc/xadc_iq_capture
 PYNQ_SDR/labs/p3_sync/orin_wake_irq_latency
 PYNQ_SDR/labs/p3_sync/zynq_p3_sync_ctl
+PYNQ_SDR/tools/zynq_rx_ddc_streamer
+Radio_Circuits/firmware/bench_rc_target
 
 # Internal editorial memos (kept locally only)
 Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Series-Memo-UA.md

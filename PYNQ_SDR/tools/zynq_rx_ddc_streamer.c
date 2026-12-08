@@ -11,7 +11,9 @@
  *   - Hardware Q5.27 IEEE-1588 PHC (`/dev/ptp0`) nanosecond timestamps embedded in each frame
  *   - Batched `sendmmsg()` UDP transmission + strict `seq_id` & `ptp_timestamp_ns` audit
  */
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -100,16 +102,43 @@ int main(int argc, char **argv) {
         fprintf(stderr,
                 "Usage:\n"
                 "  %s --self-test\n"
-                "  %s <orin_ip> <port> <num_frames> [sdr_dev=/dev/pynq-sdr-ring] [ext_adc=0]\n",
+                "  %s <orin_ip> <port> <num_frames> [sdr_dev=/dev/pynq-sdr-ring] [ext_adc=0] [stim_inc1=0x38100000] [stim_inc2=0x27F80000]\n",
                 argv[0], argv[0]);
         return 2;
     }
 
-    const char *dst_ip     = argv[1];
-    uint16_t    dst_port   = (uint16_t)strtoul(argv[2], NULL, 0);
+    const char *dst_ip = argv[1];
+    char *endp = NULL;
+    errno = 0;
+    unsigned long port_ul = strtoul(argv[2], &endp, 0);
+    if (errno != 0 || endp == argv[2] || *endp != '\0' || port_ul == 0UL || port_ul > 65535UL) {
+        fprintf(stderr, "ERROR: Invalid UDP port '%s' (expected 1..65535)\n", argv[2]);
+        return 2;
+    }
+    uint16_t    dst_port   = (uint16_t)port_ul;
     uint64_t    max_frames = strtoull(argv[3], NULL, 0);
     const char *sdr_dev    = (argc > 4) ? argv[4] : "/dev/pynq-sdr-ring";
     bool        ext_adc    = (argc > 5) ? (strtoul(argv[5], NULL, 0) != 0UL) : false;
+    uint32_t    stim_inc1  = 0x38100000U;
+    uint32_t    stim_inc2  = 0x27F80000U;
+    if (argc > 6) {
+        errno = 0;
+        unsigned long v1 = strtoul(argv[6], &endp, 0);
+        if (errno != 0 || endp == argv[6] || *endp != '\0' || v1 > 0xFFFFFFFFUL) {
+            fprintf(stderr, "ERROR: Invalid stim_inc1 '%s' (expected 32-bit unsigned integer)\n", argv[6]);
+            return 2;
+        }
+        stim_inc1 = (uint32_t)v1;
+    }
+    if (argc > 7) {
+        errno = 0;
+        unsigned long v2 = strtoul(argv[7], &endp, 0);
+        if (errno != 0 || endp == argv[7] || *endp != '\0' || v2 > 0xFFFFFFFFUL) {
+            fprintf(stderr, "ERROR: Invalid stim_inc2 '%s' (expected 32-bit unsigned integer)\n", argv[7]);
+            return 2;
+        }
+        stim_inc2 = (uint32_t)v2;
+    }
 
     int sdr_fd = open(sdr_dev, O_RDWR | O_CLOEXEC);
     if (sdr_fd < 0) {
@@ -193,8 +222,8 @@ int main(int argc, char **argv) {
         pynq_sdr_app_wr32(sdr_fd, REG_CH1_INC,    0x38000000U) < 0 || /* 14.21875 MHz */
         pynq_sdr_app_wr32(sdr_fd, REG_CH2_INC,    0x1C000000U) < 0 || /*  7.109375 MHz */
         pynq_sdr_app_wr32(sdr_fd, REG_CH3_INC,    0x54000000U) < 0 || /* 21.328125 MHz */
-        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1,  0x38100000U) < 0 || /* CH1 +15.87 kHz (bin +16) */
-        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC2,  0x27F80000U) < 0 || /* CH0 -7.93 kHz  (bin -8)  */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC1,  stim_inc1)   < 0 || /* default: CH1 +15.87 kHz (bin +16) */
+        pynq_sdr_app_wr32(sdr_fd, REG_STIM_INC2,  stim_inc2)   < 0 || /* default: CH0 -7.93 kHz  (bin -8)  */
         pynq_sdr_app_wr32(sdr_fd, REG_THRESH_CFG, 0x000F04B0U) < 0) {
         perror("pynq_sdr_app_wr32(config)");
         close(sock);

@@ -1,0 +1,38 @@
+# Native ARM Cortex-A9 (Yocto Linux 7.3.7 PREEMPT_RT) & Dual-Board UDP Verification
+
+Date: 2026-12-08
+Hardware:
+  - pynq1 (192.168.68.81) & pynq2 (192.168.68.69): Dual-core ARM Cortex-A9 @ 650 MHz (XC7Z020-1CLG400C), NEON hard-float (`-O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard`), Yocto Linux 7.3.7 #1 SMP PREEMPT_RT.
+
+## 1. Functional Verification Suites (`test_rc_dsp` & `test_mesh_crypto`) on `pynq1`
+
+```text
+Linux pynq-z1 7.3.7 #1 SMP PREEMPT_RT Mon Nov 30 11:56:47 UTC 2026 armv7l GNU/Linux
+[DC] residual_dc=-0.000000 V, tone_rms=0.14176 (err=0.021 dB)
+[AGC] target_rms=0.2500 | seg0(-46dB)=0.2463 (-0.129 dB) | seg1(+40dB step)=0.2477 (-0.082 dB, clips=12, peak_after_10ms=0.379) | seg2(-40dB step)=0.2451 (-0.171 dB) | silence=0.00158 | post-NaN=-0.081 dB
+[WEAVER] worst suppression (8/16/48 kHz, 300..3100 Hz) = 50.33 dB | max edge droop = 0.084 dB | dual-tone USB = 72.12 dB | dual-tone LSB(@1950Hz) = 104.06 dB
+[IQ-BAL] est_gain=1.12010 (true=1.12000), est_phase=6.008 deg (true=6.000 deg) | IRR before=22.25 dB -> after=61.54 dB
+[AM/CW] am_600Hz_amp=0.3476 | cw_750Hz_amp=0.3488
+ALL RC_DSP TESTS PASSED.
+[RFC 7748] X25519 test vectors & Alice-Bob ECDH: PASS
+[RFC 8032] Ed25519 TEST 1, TEST 2, TEST 3 & malleability rejection: PASS
+[RFC 8439] IETF ChaCha20-Poly1305 Section 2.8.2 test vector: PASS
+[ANTI-REPLAY] 64-bit sliding window boundary & >64 jump checks: PASS
+[SIM] 20 x 750B Codec2 voicemails recovered bit-exact! max_phy_pkt=195 B (<=200 B)
+      air_drops=106, reorders=44 | repeater: fwd=264, dedup=207, ifac_drop=20, ttl0_drop=20
+      endpoint rejections: auth/tamper=156, replay=305, ifac=20 (0 false accepts)
+ALL MESH_CRYPTO TESTS PASSED.
+```
+
+## 2. Cortex-A9 Throughput & Dual-Board (`pynq1` -> `pynq2`) Zero-Trust Codec2 Transfer
+
+```text
+=== Radio_Circuits Native Target Benchmark ===
+  [DSP 16 kHz Weaver+IQ+AGC, 161 taps] :    280.1 kSPS ( 17.5x RT, 5.71% of 1 core)
+  [DSP 48 kHz Weaver+IQ+AGC, 481 taps] :    109.0 kSPS (  2.3x RT, 44.05% of 1 core)
+  [X25519 ECDH RFC 7748]               :  26945.3 us/op
+  [Ed25519 Sign / Verify RFC 8032]     :  48861.5 us /  97513.6 us
+  [ChaCha20-Poly1305 150B Seal+Open]   :    24.40 us/pair (11.73 MiB/s)
+[MESH-NODE-A -> 192.168.68.69:5912] tx_complete=1 frags_sent=5 bytes_sent=975 acked_mask=0x001f elapsed=2.84 ms
+[MESH-NODE-B] rx_complete=1 rec_len=750 bit_exact=YES valid_frags=5 acks_sent=5
+```

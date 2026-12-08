@@ -1,7 +1,11 @@
 #include "sdr3_orin_ring.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cufft.h>
+#ifdef HAVE_TENSORRT
+#include <NvInfer.h>
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -36,6 +40,19 @@
 #define TILE_F  (BLOCK_F + 2 * RAD_F)         /* 58 */
 #define SAT_STRIDE_F 60
 
+#ifdef HAVE_TENSORRT
+namespace {
+class OrinTrtLogger final : public nvinfer1::ILogger {
+public:
+    void log(Severity severity, const char *msg) noexcept override {
+        if (severity <= Severity::kWARNING) {
+            fprintf(stderr, "[TRT] %s\n", msg);
+        }
+    }
+};
+} // namespace
+#endif
+
 struct orin_gpu_ctx {
     orin_zero_copy_ring_t *h_ring;
     orin_zero_copy_ring_t *d_ring;
@@ -43,33 +60,61 @@ struct orin_gpu_ctx {
     cufftHandle            fft_plan;
     cudaEvent_t            ev_start;
     cudaEvent_t            ev_after_fft;
+    cudaEvent_t            ev_after_cfar;
     cudaEvent_t            ev_end;
 
     float                 *d_bh_win;
     float                  win_power_norm;
     cufftComplex          *d_fft_in;     /* [4 * 512] */
     cufftComplex          *d_fft_out;    /* [4 * 512] */
-    float                 *d_spec_hist;  /* [4 * CFAR_HIST_FRAMES * 512] */
+    cufftComplex          *d_iq_hist;    /* [SDR3_MAX_NODES * CFAR_HIST_FRAMES * 4 * 256] */
+    float                 *d_spec_hist;  /* [SDR3_MAX_NODES * 4 * CFAR_HIST_FRAMES * 512] */
 
     /* Mapped zero-copy status words (I/O-coherent after cudaStreamSynchronize on Orin & x86_64):
-     * word 0: hit_count (lower 32 bits), word 1: atomicMax((snr_milli << 32) | (ch << 16) | bin) */
+     * word 0: hit_count (lower 32 bits), word 1: atomicMax((pwr_f32_bits << 32) | (ch << 16) | bin) */
     unsigned long long    *h_hit_stats;
     unsigned long long    *d_hit_stats;
 
+    /* TensorRT FP16 1D-ResNet I/O buffers (`iq_in`: FP16 [1,2,256], `logits`: mapped FP32 [1,6]) */
+    __half                *d_trt_in;
+    float                 *h_trt_logits;
+    float                 *d_trt_logits;
+    bool                   trt_loaded;
+#ifdef HAVE_TENSORRT
+    OrinTrtLogger               *trt_logger;
+    nvinfer1::IRuntime          *trt_runtime;
+    nvinfer1::ICudaEngine       *trt_engine;
+    nvinfer1::IExecutionContext *trt_ctx;
+#endif
+
     double                 alpha;
-    uint64_t               frames_pushed;
+    uint64_t               node_frames[SDR3_MAX_NODES];
 };
+
+extern "C" const char *orin_amc_class_name(int class_id) {
+    static const char *const kNames[SDR3_AMC_CLASSES] = {
+        "CW", "AM", "NFM", "QPSK", "FHSS", "LFM"
+    };
+    if (class_id < 0 || class_id >= (int)SDR3_AMC_CLASSES) {
+        return "NONE";
+    }
+    return kNames[class_id];
+}
 
 extern "C" double orin_cfar_alpha_from_pfa(int n_train, double p_fa) {
     return (double)n_train * (pow(p_fa, -1.0 / (double)n_train) - 1.0);
 }
 
-/* Unpack two consecutive 256-sample TDM frames (50% Welch overlap = 512 samples x 4 channels)
- * directly from zero-copy mapped memory and apply 4-term Blackman-Harris window (-92 dB). */
+/* Per-node 50% Welch overlap unpacker + unwindowed circular I/Q history recorder.
+ * Writes current 256-sample frame to disjoint row `hist_row` while reading previous 256 samples
+ * from read-only row `prev_row = (hist_row + 15) % 16` (zero inter-block read/write hazard). */
 __global__ void k_unpack_window_512(const orin_zero_copy_ring_t * __restrict__ d_ring,
-                                    uint32_t slot_prev,
                                     uint32_t slot_cur,
+                                    uint32_t node_id,
+                                    uint32_t hist_row,
+                                    bool first_node_frame,
                                     const float * __restrict__ bh_win,
+                                    cufftComplex * __restrict__ d_iq_hist,
                                     cufftComplex * __restrict__ fft_in) {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= SDR3_NUM_CHANNELS * SDR3_NFFT) {
@@ -78,17 +123,73 @@ __global__ void k_unpack_window_512(const orin_zero_copy_ring_t * __restrict__ d
     uint32_t ch   = idx / SDR3_NFFT;
     uint32_t samp = idx % SDR3_NFFT;
 
-    const int16_t *iq_src = (samp < SDR3_SAMPLES_PER_CH)
-                                ? d_ring->slots[slot_prev].pkt.iq_interleaved
-                                : d_ring->slots[slot_cur].pkt.iq_interleaved;
-    uint32_t local_s = (samp < SDR3_SAMPLES_PER_CH) ? samp : (samp - SDR3_SAMPLES_PER_CH);
-    uint32_t tdm_idx = (local_s * SDR3_NUM_CHANNELS + ch) * 2U;
+    const size_t frame_stride = (size_t)SDR3_NUM_CHANNELS * SDR3_SAMPLES_PER_CH;
+    const size_t cur_base  = ((size_t)node_id * CFAR_HIST_FRAMES + (size_t)hist_row) * frame_stride;
+    const uint32_t prev_row = (hist_row + CFAR_HIST_FRAMES - 1U) % CFAR_HIST_FRAMES;
+    const size_t prev_base = ((size_t)node_id * CFAR_HIST_FRAMES + (size_t)prev_row) * frame_stride;
 
-    float w  = bh_win[samp] * (1.0f / 32768.0f);
-    float re = (float)iq_src[tdm_idx + 0U] * w;
-    float im = (float)iq_src[tdm_idx + 1U] * w;
+    cufftComplex raw;
+    if (samp >= SDR3_SAMPLES_PER_CH) {
+        uint32_t local_s = samp - SDR3_SAMPLES_PER_CH;
+        const int16_t *iq_src = d_ring->slots[slot_cur].pkt.iq_interleaved;
+        uint32_t tdm_idx = (local_s * SDR3_NUM_CHANNELS + ch) * 2U;
+        raw = make_cuFloatComplex((float)iq_src[tdm_idx + 0U] * (1.0f / 32768.0f),
+                                  (float)iq_src[tdm_idx + 1U] * (1.0f / 32768.0f));
+        d_iq_hist[cur_base + (size_t)ch * SDR3_SAMPLES_PER_CH + local_s] = raw;
+    } else if (first_node_frame) {
+        const int16_t *iq_src = d_ring->slots[slot_cur].pkt.iq_interleaved;
+        uint32_t tdm_idx = (samp * SDR3_NUM_CHANNELS + ch) * 2U;
+        raw = make_cuFloatComplex((float)iq_src[tdm_idx + 0U] * (1.0f / 32768.0f),
+                                  (float)iq_src[tdm_idx + 1U] * (1.0f / 32768.0f));
+    } else {
+        raw = d_iq_hist[prev_base + (size_t)ch * SDR3_SAMPLES_PER_CH + samp];
+    }
 
-    fft_in[idx] = make_cuFloatComplex(re, im);
+    float w = bh_win[samp];
+    fft_in[idx] = make_cuFloatComplex(raw.x * w, raw.y * w);
+}
+
+/* Extract the exact 256-sample time-domain burst at `center_h_row` that triggered 2D CA-CFAR,
+ * mix down by coarse CFAR peak frequency, RMS-normalize, and convert to FP16 [1, 2, 256]. */
+__global__ void k_prepare_trt_input_256(const cufftComplex * __restrict__ d_iq_hist,
+                                        uint32_t node_id,
+                                        uint32_t center_h_row,
+                                        const unsigned long long * __restrict__ d_hit_stats,
+                                        __half * __restrict__ d_trt_in) {
+    __shared__ float s_pwr[SDR3_SAMPLES_PER_CH];
+    const uint32_t tid = threadIdx.x;
+    if (tid >= SDR3_SAMPLES_PER_CH) {
+        return;
+    }
+
+    unsigned long long pk = d_hit_stats[1];
+    uint32_t peak_ch  = (uint32_t)((pk >> 16) & 0x3ULL);
+    uint32_t peak_bin = (uint32_t)(pk & 0x1FFULL);
+
+    size_t src_off = (((size_t)node_id * CFAR_HIST_FRAMES + (size_t)center_h_row) * SDR3_NUM_CHANNELS
+                      + (size_t)peak_ch) * SDR3_SAMPLES_PER_CH + tid;
+    cufftComplex raw = d_iq_hist[src_off];
+
+    float f_coarse = (float)((int)peak_bin - (int)(SDR3_NFFT / 2U)) * (1.0f / (float)SDR3_NFFT);
+    float angle    = -6.283185307179586f * f_coarse * (float)tid;
+    float sn = 0.0f, cs = 1.0f;
+    __sincosf(angle, &sn, &cs);
+
+    float re = raw.x * cs - raw.y * sn;
+    float im = raw.x * sn + raw.y * cs;
+    s_pwr[tid] = re * re + im * im;
+    __syncthreads();
+
+    for (uint32_t s = SDR3_SAMPLES_PER_CH / 2U; s > 0U; s >>= 1U) {
+        if (tid < s) {
+            s_pwr[tid] += s_pwr[tid + s];
+        }
+        __syncthreads();
+    }
+
+    float inv_rms = rsqrtf(s_pwr[0] * (1.0f / (float)SDR3_SAMPLES_PER_CH) + 1.0e-12f);
+    d_trt_in[tid]                       = __float2half(re * inv_rms);
+    d_trt_in[SDR3_SAMPLES_PER_CH + tid] = __float2half(im * inv_rms);
 }
 
 /* Compute FFT-shifted power spectrum P[ch, hist_row, k_shifted] = (Re^2 + Im^2) / W_norm */
@@ -295,10 +396,12 @@ __global__ void k_streaming_cfar_4ch(const float * __restrict__ spec_hist,
 
         if (cut_pwr > alpha * noise_est && noise_est > 0.0) {
             atomicAdd(&hit_stats[0], 1ULL);
-            float snr_db = 10.0f * log10f((float)(cut_pwr / noise_est));
-            uint32_t snr_milli = (snr_db > 0.0f) ? (uint32_t)(snr_db * 1000.0f) : 0U;
+            /* Rank simultaneous CFAR-verified detections across CH0..CH3 by physical carrier power
+             * (`__float_as_uint` preserves strict monotonic order on non-negative IEEE-754 floats)
+             * so AMC classifies the dominant active emitter rather than a low-level spur in an idle channel. */
+            uint32_t pwr_key = __float_as_uint(fmaxf((float)cut_pwr, 0.0f));
             unsigned long long packed_peak =
-                ((unsigned long long)snr_milli << 32) |
+                ((unsigned long long)pwr_key << 32) |
                 ((unsigned long long)(ch & 0xFFFFU) << 16) |
                 (unsigned long long)((uint32_t)cut_bin & 0xFFFFU);
             atomicMax(&hit_stats[1], packed_peak);
@@ -360,18 +463,45 @@ extern "C" int orin_gpu_pipeline_init(orin_gpu_ctx_t **out_ctx,
     }
     ctx->alpha = orin_cfar_alpha_from_pfa(CFAR_N_TRAIN, p_fa);
 
-    CUDA_CHECK_RET(cudaHostAlloc((void **)&ctx->h_ring, sizeof(orin_zero_copy_ring_t), cudaHostAllocMapped));
+#define INIT_CUDA_CHK(call)                                                   \
+    do {                                                                      \
+        cudaError_t err__ = (call);                                           \
+        if (err__ != cudaSuccess) {                                           \
+            fprintf(stderr, "[CUDA ERROR] %s:%d: %s\n", __FILE__, __LINE__,   \
+                    cudaGetErrorString(err__));                               \
+            orin_gpu_pipeline_destroy(ctx);                                   \
+            return -1;                                                        \
+        }                                                                     \
+    } while (0)
+
+#define INIT_CUFFT_CHK(call)                                                  \
+    do {                                                                      \
+        cufftResult res__ = (call);                                           \
+        if (res__ != CUFFT_SUCCESS) {                                         \
+            fprintf(stderr, "[CUFFT ERROR] %s:%d: code %d\n",                 \
+                    __FILE__, __LINE__, (int)res__);                          \
+            orin_gpu_pipeline_destroy(ctx);                                   \
+            return -1;                                                        \
+        }                                                                     \
+    } while (0)
+
+    INIT_CUDA_CHK(cudaHostAlloc((void **)&ctx->h_ring, sizeof(orin_zero_copy_ring_t), cudaHostAllocMapped));
     memset(ctx->h_ring, 0, sizeof(orin_zero_copy_ring_t));
-    CUDA_CHECK_RET(cudaHostGetDevicePointer((void **)&ctx->d_ring, ctx->h_ring, 0));
+    INIT_CUDA_CHK(cudaHostGetDevicePointer((void **)&ctx->d_ring, ctx->h_ring, 0));
 
-    CUDA_CHECK_RET(cudaHostAlloc((void **)&ctx->h_hit_stats, 2U * sizeof(unsigned long long), cudaHostAllocMapped));
+    INIT_CUDA_CHK(cudaHostAlloc((void **)&ctx->h_hit_stats, 2U * sizeof(unsigned long long), cudaHostAllocMapped));
     memset(ctx->h_hit_stats, 0, 2U * sizeof(unsigned long long));
-    CUDA_CHECK_RET(cudaHostGetDevicePointer((void **)&ctx->d_hit_stats, ctx->h_hit_stats, 0));
+    INIT_CUDA_CHK(cudaHostGetDevicePointer((void **)&ctx->d_hit_stats, ctx->h_hit_stats, 0));
 
-    CUDA_CHECK_RET(cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking));
-    CUDA_CHECK_RET(cudaEventCreate(&ctx->ev_start));
-    CUDA_CHECK_RET(cudaEventCreate(&ctx->ev_after_fft));
-    CUDA_CHECK_RET(cudaEventCreate(&ctx->ev_end));
+    INIT_CUDA_CHK(cudaHostAlloc((void **)&ctx->h_trt_logits, SDR3_AMC_CLASSES * sizeof(float), cudaHostAllocMapped));
+    memset(ctx->h_trt_logits, 0, SDR3_AMC_CLASSES * sizeof(float));
+    INIT_CUDA_CHK(cudaHostGetDevicePointer((void **)&ctx->d_trt_logits, ctx->h_trt_logits, 0));
+
+    INIT_CUDA_CHK(cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking));
+    INIT_CUDA_CHK(cudaEventCreate(&ctx->ev_start));
+    INIT_CUDA_CHK(cudaEventCreate(&ctx->ev_after_fft));
+    INIT_CUDA_CHK(cudaEventCreate(&ctx->ev_after_cfar));
+    INIT_CUDA_CHK(cudaEventCreate(&ctx->ev_end));
 
     float h_win[SDR3_NFFT];
     double sum_sq = 0.0;
@@ -387,32 +517,199 @@ extern "C" int orin_gpu_pipeline_init(orin_gpu_ctx_t **out_ctx,
     }
     ctx->win_power_norm = (float)sum_sq;
 
-    CUDA_CHECK_RET(cudaMalloc((void **)&ctx->d_bh_win, SDR3_NFFT * sizeof(float)));
-    CUDA_CHECK_RET(cudaMemcpy(ctx->d_bh_win, h_win, SDR3_NFFT * sizeof(float), cudaMemcpyHostToDevice));
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_bh_win, SDR3_NFFT * sizeof(float)));
+    INIT_CUDA_CHK(cudaMemcpy(ctx->d_bh_win, h_win, SDR3_NFFT * sizeof(float), cudaMemcpyHostToDevice));
 
-    CUDA_CHECK_RET(cudaMalloc((void **)&ctx->d_fft_in, SDR3_NUM_CHANNELS * SDR3_NFFT * sizeof(cufftComplex)));
-    CUDA_CHECK_RET(cudaMalloc((void **)&ctx->d_fft_out, SDR3_NUM_CHANNELS * SDR3_NFFT * sizeof(cufftComplex)));
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_fft_in, SDR3_NUM_CHANNELS * SDR3_NFFT * sizeof(cufftComplex)));
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_fft_out, SDR3_NUM_CHANNELS * SDR3_NFFT * sizeof(cufftComplex)));
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_trt_in, 2U * SDR3_SAMPLES_PER_CH * sizeof(__half)));
+    INIT_CUDA_CHK(cudaMemset(ctx->d_trt_in, 0, 2U * SDR3_SAMPLES_PER_CH * sizeof(__half)));
 
-    size_t hist_bytes = (size_t)SDR3_NUM_CHANNELS * CFAR_HIST_FRAMES * SDR3_NFFT * sizeof(float);
-    CUDA_CHECK_RET(cudaMalloc((void **)&ctx->d_spec_hist, hist_bytes));
-    CUDA_CHECK_RET(cudaMemset(ctx->d_spec_hist, 0, hist_bytes));
+    size_t iq_hist_bytes = (size_t)SDR3_MAX_NODES * CFAR_HIST_FRAMES * SDR3_NUM_CHANNELS *
+                           SDR3_SAMPLES_PER_CH * sizeof(cufftComplex);
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_iq_hist, iq_hist_bytes));
+    INIT_CUDA_CHK(cudaMemset(ctx->d_iq_hist, 0, iq_hist_bytes));
 
-    CUFFT_CHECK_RET(cufftPlan1d(&ctx->fft_plan, (int)SDR3_NFFT, CUFFT_C2C, (int)SDR3_NUM_CHANNELS));
-    CUFFT_CHECK_RET(cufftSetStream(ctx->fft_plan, ctx->stream));
+    size_t hist_bytes = (size_t)SDR3_MAX_NODES * SDR3_NUM_CHANNELS * CFAR_HIST_FRAMES * SDR3_NFFT * sizeof(float);
+    INIT_CUDA_CHK(cudaMalloc((void **)&ctx->d_spec_hist, hist_bytes));
+    INIT_CUDA_CHK(cudaMemset(ctx->d_spec_hist, 0, hist_bytes));
+
+    INIT_CUFFT_CHK(cufftPlan1d(&ctx->fft_plan, (int)SDR3_NFFT, CUFFT_C2C, (int)SDR3_NUM_CHANNELS));
+    INIT_CUFFT_CHK(cufftSetStream(ctx->fft_plan, ctx->stream));
+
+#undef INIT_CUFFT_CHK
+#undef INIT_CUDA_CHK
 
     *out_ctx         = ctx;
     *out_mapped_ring = ctx->h_ring;
     return 0;
 }
 
+extern "C" int orin_gpu_load_trt_amc(orin_gpu_ctx_t *ctx, const char *engine_path) {
+    if (ctx == NULL || engine_path == NULL || engine_path[0] == '\0') {
+        return -1;
+    }
+#ifdef HAVE_TENSORRT
+    FILE *fp = fopen(engine_path, "rb");
+    if (fp == NULL) {
+        perror("fopen(trt_engine)");
+        return -1;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return -1;
+    }
+    void *blob = malloc((size_t)fsz);
+    if (blob == NULL) {
+        fclose(fp);
+        return -1;
+    }
+    if (fread(blob, 1U, (size_t)fsz, fp) != (size_t)fsz) {
+        free(blob);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+
+    ctx->trt_logger  = new OrinTrtLogger();
+    ctx->trt_runtime = nvinfer1::createInferRuntime(*ctx->trt_logger);
+    if (ctx->trt_runtime == NULL) {
+        free(blob);
+        return -1;
+    }
+    ctx->trt_engine = ctx->trt_runtime->deserializeCudaEngine(blob, (size_t)fsz);
+    free(blob);
+    if (ctx->trt_engine == NULL) {
+        return -1;
+    }
+    ctx->trt_ctx = ctx->trt_engine->createExecutionContext();
+    if (ctx->trt_ctx == NULL) {
+        return -1;
+    }
+    if (!ctx->trt_ctx->setTensorAddress("iq_in", ctx->d_trt_in) ||
+        !ctx->trt_ctx->setTensorAddress("logits", ctx->d_trt_logits)) {
+        fprintf(stderr, "[TRT] Failed to bind iq_in / logits tensor addresses\n");
+        return -1;
+    }
+    /* Warm up Ampere Tensor Core kernels once during initialization */
+    for (int w = 0; w < 4; w++) {
+        if (!ctx->trt_ctx->enqueueV3(ctx->stream)) {
+            fprintf(stderr, "[TRT] Warmup enqueueV3 failed\n");
+            return -1;
+        }
+    }
+    CUDA_CHECK_RET(cudaStreamSynchronize(ctx->stream));
+    ctx->trt_loaded = true;
+    return 0;
+#else
+    (void)ctx;
+    fprintf(stderr, "[TRT] Built without TensorRT headers (NvInfer.h not present on this host)\n");
+    return -1;
+#endif
+}
+
+#ifdef HAVE_TENSORRT
+static int cmp_flt_asc(const void *a, const void *b) {
+    float fa = *(const float *)a;
+    float fb = *(const float *)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static double pct_flt(const float *arr, size_t n, double p) {
+    if (n == 0U) {
+        return 0.0;
+    }
+    double pos = p * (double)(n - 1U);
+    size_t idx = (size_t)pos;
+    double frac = pos - (double)idx;
+    if (idx + 1U < n) {
+        return (double)arr[idx] * (1.0 - frac) + (double)arr[idx + 1U] * frac;
+    }
+    return (double)arr[idx];
+}
+#endif
+
+extern "C" int orin_gpu_eval_trt_fp16_batch(orin_gpu_ctx_t *ctx,
+                                            const uint16_t *h_fp16_iq,
+                                            const int32_t *h_labels,
+                                            size_t num_samples,
+                                            uint32_t conf_mat[SDR3_AMC_CLASSES][SDR3_AMC_CLASSES],
+                                            double *out_p50_ms,
+                                            double *out_p99_ms,
+                                            double *out_p999_ms) {
+    if (ctx == NULL || !ctx->trt_loaded || h_fp16_iq == NULL || h_labels == NULL || num_samples == 0U) {
+        return -1;
+    }
+#ifdef HAVE_TENSORRT
+    memset(conf_mat, 0, sizeof(uint32_t) * SDR3_AMC_CLASSES * SDR3_AMC_CLASSES);
+    float *lat_ms = (float *)calloc(num_samples, sizeof(float));
+    if (lat_ms == NULL) {
+        return -1;
+    }
+    const size_t samp_elems = 2U * SDR3_SAMPLES_PER_CH;
+    for (size_t i = 0; i < num_samples; i++) {
+        if (cudaMemcpyAsync(ctx->d_trt_in, h_fp16_iq + i * samp_elems,
+                            samp_elems * sizeof(uint16_t),
+                            cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+            cudaEventRecord(ctx->ev_after_cfar, ctx->stream) != cudaSuccess ||
+            !ctx->trt_ctx->enqueueV3(ctx->stream) ||
+            cudaEventRecord(ctx->ev_end, ctx->stream) != cudaSuccess ||
+            cudaStreamSynchronize(ctx->stream) != cudaSuccess) {
+            free(lat_ms);
+            return -1;
+        }
+
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, ctx->ev_after_cfar, ctx->ev_end) != cudaSuccess) {
+            free(lat_ms);
+            return -1;
+        }
+        lat_ms[i] = ms;
+
+        int best_c = 0;
+        float best_v = ctx->h_trt_logits[0];
+        for (int c = 1; c < (int)SDR3_AMC_CLASSES; c++) {
+            if (ctx->h_trt_logits[c] > best_v) {
+                best_v = ctx->h_trt_logits[c];
+                best_c = c;
+            }
+        }
+        int truth = h_labels[i];
+        if (truth >= 0 && truth < (int)SDR3_AMC_CLASSES) {
+            conf_mat[truth][best_c]++;
+        }
+    }
+    qsort(lat_ms, num_samples, sizeof(float), cmp_flt_asc);
+    if (out_p50_ms)  *out_p50_ms  = pct_flt(lat_ms, num_samples, 0.50);
+    if (out_p99_ms)  *out_p99_ms  = pct_flt(lat_ms, num_samples, 0.99);
+    if (out_p999_ms) *out_p999_ms = pct_flt(lat_ms, num_samples, 0.999);
+    free(lat_ms);
+    return 0;
+#else
+    (void)conf_mat;
+    (void)out_p50_ms;
+    (void)out_p99_ms;
+    (void)out_p999_ms;
+    return -1;
+#endif
+}
+
 extern "C" int orin_gpu_reset_history(orin_gpu_ctx_t *ctx) {
     if (ctx == NULL) {
         return -1;
     }
-    size_t hist_bytes = (size_t)SDR3_NUM_CHANNELS * CFAR_HIST_FRAMES * SDR3_NFFT * sizeof(float);
+    size_t iq_hist_bytes = (size_t)SDR3_MAX_NODES * CFAR_HIST_FRAMES * SDR3_NUM_CHANNELS *
+                           SDR3_SAMPLES_PER_CH * sizeof(cufftComplex);
+    size_t hist_bytes = (size_t)SDR3_MAX_NODES * SDR3_NUM_CHANNELS * CFAR_HIST_FRAMES * SDR3_NFFT * sizeof(float);
+    CUDA_CHECK_RET(cudaMemsetAsync(ctx->d_iq_hist, 0, iq_hist_bytes, ctx->stream));
     CUDA_CHECK_RET(cudaMemsetAsync(ctx->d_spec_hist, 0, hist_bytes, ctx->stream));
     CUDA_CHECK_RET(cudaStreamSynchronize(ctx->stream));
-    ctx->frames_pushed = 0ULL;
+    memset(ctx->node_frames, 0, sizeof(ctx->node_frames));
     return 0;
 }
 
@@ -422,9 +719,12 @@ extern "C" int orin_gpu_process_slot(orin_gpu_ctx_t *ctx,
     if (ctx == NULL || out_metrics == NULL) {
         return -1;
     }
-    uint32_t slot_cur  = (uint32_t)(slot_idx % SDR3_RING_SLOTS);
-    uint32_t slot_prev = (slot_idx == 0ULL) ? slot_cur : (uint32_t)((slot_idx - 1ULL) % SDR3_RING_SLOTS);
-    uint32_t hist_row  = (uint32_t)(ctx->frames_pushed % CFAR_HIST_FRAMES);
+    uint32_t slot_cur = (uint32_t)(slot_idx % SDR3_RING_SLOTS);
+    uint32_t node_id  = (uint32_t)(ctx->h_ring->slots[slot_cur].node_id % SDR3_MAX_NODES);
+    uint64_t n_pushed = ctx->node_frames[node_id];
+    uint32_t hist_row = (uint32_t)(n_pushed % CFAR_HIST_FRAMES);
+    float   *node_spec_hist = ctx->d_spec_hist +
+                              (size_t)node_id * SDR3_NUM_CHANNELS * CFAR_HIST_FRAMES * SDR3_NFFT;
 
     ctx->h_hit_stats[0] = 0ULL;
     ctx->h_hit_stats[1] = 0ULL;
@@ -433,40 +733,85 @@ extern "C" int orin_gpu_process_slot(orin_gpu_ctx_t *ctx,
 
     const uint32_t total_bins = SDR3_NUM_CHANNELS * SDR3_NFFT; /* 2048 */
     k_unpack_window_512<<<(total_bins + 255U) / 256U, 256U, 0, ctx->stream>>>(
-        ctx->d_ring, slot_prev, slot_cur, ctx->d_bh_win, ctx->d_fft_in);
+        ctx->d_ring, slot_cur, node_id, hist_row, (n_pushed == 0ULL),
+        ctx->d_bh_win, ctx->d_iq_hist, ctx->d_fft_in);
 
     CUFFT_CHECK_RET(cufftExecC2C(ctx->fft_plan, ctx->d_fft_in, ctx->d_fft_out, CUFFT_FORWARD));
 
     k_power_history_update<<<(total_bins + 255U) / 256U, 256U, 0, ctx->stream>>>(
-        ctx->d_fft_out, 1.0f / ctx->win_power_norm, hist_row, ctx->d_spec_hist);
+        ctx->d_fft_out, 1.0f / ctx->win_power_norm, hist_row, node_spec_hist);
 
     CUDA_CHECK_RET(cudaEventRecord(ctx->ev_after_fft, ctx->stream));
 
-    if (ctx->frames_pushed + 1ULL >= CFAR_OUTER_T) {
+    bool cfar_ready = (n_pushed + 1ULL >= CFAR_OUTER_T);
+    if (cfar_ready) {
         dim3 grid(SDR3_NFFT / BLOCK_F, SDR3_NUM_CHANNELS);
         dim3 block(BLOCK_F, 1U);
         k_streaming_cfar_4ch<<<grid, block, 0, ctx->stream>>>(
-            ctx->d_spec_hist, hist_row, ctx->alpha, ctx->d_hit_stats);
+            node_spec_hist, hist_row, ctx->alpha, ctx->d_hit_stats);
     }
+
+    CUDA_CHECK_RET(cudaEventRecord(ctx->ev_after_cfar, ctx->stream));
+
+    bool ran_trt = false;
+#ifdef HAVE_TENSORRT
+    if (cfar_ready && ctx->trt_loaded && ctx->trt_ctx != NULL) {
+        uint32_t center_h_row = (hist_row + CFAR_HIST_FRAMES - RAD_T) % CFAR_HIST_FRAMES;
+        k_prepare_trt_input_256<<<1U, SDR3_SAMPLES_PER_CH, 0, ctx->stream>>>(
+            ctx->d_iq_hist, node_id, center_h_row, ctx->d_hit_stats, ctx->d_trt_in);
+        if (!ctx->trt_ctx->enqueueV3(ctx->stream)) {
+            return -1;
+        }
+        ran_trt = true;
+    }
+#endif
 
     CUDA_CHECK_RET(cudaEventRecord(ctx->ev_end, ctx->stream));
     CUDA_CHECK_RET(cudaStreamSynchronize(ctx->stream));
 
-    ctx->frames_pushed++;
+    ctx->node_frames[node_id] = n_pushed + 1ULL;
 
-    float fft_ms = 0.0f, cfar_ms = 0.0f, tot_ms = 0.0f;
+    float fft_ms = 0.0f, cfar_ms = 0.0f, trt_ms = 0.0f, tot_ms = 0.0f;
     CUDA_CHECK_RET(cudaEventElapsedTime(&fft_ms, ctx->ev_start, ctx->ev_after_fft));
-    CUDA_CHECK_RET(cudaEventElapsedTime(&cfar_ms, ctx->ev_after_fft, ctx->ev_end));
+    CUDA_CHECK_RET(cudaEventElapsedTime(&cfar_ms, ctx->ev_after_fft, ctx->ev_after_cfar));
+    if (ran_trt) {
+        CUDA_CHECK_RET(cudaEventElapsedTime(&trt_ms, ctx->ev_after_cfar, ctx->ev_end));
+    }
     CUDA_CHECK_RET(cudaEventElapsedTime(&tot_ms, ctx->ev_start, ctx->ev_end));
 
     unsigned long long pk = ctx->h_hit_stats[1];
-    out_metrics->win_fft_ms   = fft_ms;
-    out_metrics->cfar_ms      = cfar_ms;
-    out_metrics->total_gpu_ms = tot_ms;
-    out_metrics->hit_count    = (uint32_t)ctx->h_hit_stats[0];
-    out_metrics->peak_ch      = (uint32_t)((pk >> 16) & 0xFFFFULL);
-    out_metrics->peak_bin     = (uint32_t)(pk & 0xFFFFULL);
-    out_metrics->peak_snr_db  = (float)((uint32_t)(pk >> 32)) * 0.001f;
+    uint32_t hits = (uint32_t)ctx->h_hit_stats[0];
+    uint32_t pwr_bits = (uint32_t)(pk >> 32);
+    float    peak_pwr = 0.0f;
+    memcpy(&peak_pwr, &pwr_bits, sizeof(peak_pwr));
+    out_metrics->win_fft_ms     = fft_ms;
+    out_metrics->cfar_ms        = cfar_ms;
+    out_metrics->amc_trt_ms     = trt_ms;
+    out_metrics->total_gpu_ms   = tot_ms;
+    out_metrics->hit_count      = hits;
+    out_metrics->peak_ch        = (uint32_t)((pk >> 16) & 0xFFFFULL);
+    out_metrics->peak_bin       = (uint32_t)(pk & 0xFFFFULL);
+    out_metrics->peak_snr_db    = (peak_pwr > 1.0e-20f) ? (10.0f * log10f(peak_pwr)) : -200.0f;
+    out_metrics->node_id        = (uint8_t)node_id;
+    out_metrics->amc_class_id   = -1;
+    out_metrics->amc_confidence = 0.0f;
+
+    if (ran_trt && hits > 0U) {
+        int   best_c = 0;
+        float max_l  = ctx->h_trt_logits[0];
+        for (int c = 1; c < (int)SDR3_AMC_CLASSES; c++) {
+            if (ctx->h_trt_logits[c] > max_l) {
+                max_l  = ctx->h_trt_logits[c];
+                best_c = c;
+            }
+        }
+        float sum_exp = 0.0f;
+        for (int c = 0; c < (int)SDR3_AMC_CLASSES; c++) {
+            sum_exp += expf(ctx->h_trt_logits[c] - max_l);
+        }
+        out_metrics->amc_class_id   = (int8_t)best_c;
+        out_metrics->amc_confidence = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    }
     return 0;
 }
 
@@ -561,15 +906,25 @@ extern "C" void orin_gpu_pipeline_destroy(orin_gpu_ctx_t *ctx) {
     if (ctx == NULL) {
         return;
     }
+#ifdef HAVE_TENSORRT
+    delete ctx->trt_ctx;
+    delete ctx->trt_engine;
+    delete ctx->trt_runtime;
+    delete ctx->trt_logger;
+#endif
     cufftDestroy(ctx->fft_plan);
     cudaFree(ctx->d_spec_hist);
+    cudaFree(ctx->d_iq_hist);
+    cudaFree(ctx->d_trt_in);
     cudaFree(ctx->d_fft_out);
     cudaFree(ctx->d_fft_in);
     cudaFree(ctx->d_bh_win);
     cudaEventDestroy(ctx->ev_end);
+    cudaEventDestroy(ctx->ev_after_cfar);
     cudaEventDestroy(ctx->ev_after_fft);
     cudaEventDestroy(ctx->ev_start);
     cudaStreamDestroy(ctx->stream);
+    cudaFreeHost(ctx->h_trt_logits);
     cudaFreeHost(ctx->h_hit_stats);
     cudaFreeHost(ctx->h_ring);
     free(ctx);
