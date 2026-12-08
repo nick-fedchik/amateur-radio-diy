@@ -1,0 +1,108 @@
+================================================================================
+Live Heterogeneous SDR Benchmark — Digilent PYNQ-Z1 -> NVIDIA Jetson AGX Orin 64GB
+Date          : 2026-12-08
+Sender Node   : pynq1 (192.168.68.81) — Digilent PYNQ-Z1 (Zynq-7020 xc7z020clg400-1)
+                Custom Yocto Linux 7.3.7 #1 SMP PREEMPT_RT (36 MiB C-only rootfs,
+                CONFIG_IO_STRICT_DEVMEM=y, /dev/pynq-sdr-ring 32 MiB S_AXI_HP0 DMA,
+                FCLK1 = 65.000 MHz, /dev/ptp0 Q5.27 IEEE-1588 PHC, rx_ddc_udp.bin)
+Receiver Node : jetson (192.168.68.68) — NVIDIA Jetson AGX Orin Developer Kit (64 GB LPDDR5)
+                Board ID p3737-0000+p3701-0005, JetPack R36.4.7 (Linux 5.15.148-tegra),
+                CUDA 12.6 (nvcc V12.6.68, native Ampere iGPU -arch=sm_87), MODE_50W
+Transport     : 1000BASE-T Gigabit Ethernet (Zynq PS7 GEM0 MTU=1500 -> 3x IPv4 fragments
+                [1480 + 1480 + 1160 B] per 4112 B 0x53445233 UDP datagram, Orin MGBE
+                transparent kernel IPv4 reassembly into 16 MiB SO_RCVBUF -> recvmmsg() ->
+                LPDDR5 cudaHostAllocMapped Zero-Copy ring)
+================================================================================
+
+1. Native Ampere (`-arch=sm_87`) Strict Build Verification on Jetson AGX Orin
+-----------------------------------------------------------------------------
+Command on jetson:
+  make sm87_strict
+  make NVFLAGS="-std=c++17 -O3 -arch=sm_87 -Xcompiler \"-Wall,-Wextra,-Werror\"" all
+
+Result:
+  0 warnings, 0 errors (`cc -std=c11 -O3 -Wall -Wextra -Werror -pedantic` +
+  `nvcc V12.6.68 -std=c++17 -O3 -arch=sm_87 -Xcompiler "-Wall,-Wextra,-Werror"`).
+
+2. 10^7-Cell Synthetic AWGN False-Alarm Calibration on Orin Ampere iGPU (`sm_87`)
+---------------------------------------------------------------------------------
+Verbatim Output (`sudo jetson_clocks`, `MODE_50W`):
+  === 2D CA-CFAR AWGN Statistical Calibration ===
+    Window geometry  : Outer 15x27 (405) - Guard 5x7 (35) => N_train = 370
+    Target P_fa      : 1.000e-05 (analytical alpha = 11.693916 = +10.68 dB)
+    Evaluated cells  : 10133504 (>= 10^7 requirement)
+    False alarms     : 101 (expected 101.34 +- 4*sigma=40.27, |z|=0.03)
+    Empirical P_fa   : 9.967e-06
+    Target detection : 200 / 200 (+16 dB isolated point targets)
+    GPU SAT kernel   : 10.719 ms for 10133504 cells (0.95 Gcells/s)
+  [CFAR-AWGN] PASS
+
+  (Under dynamic DVFS before `jetson_clocks`, identical 101/101.34 detections execute in
+   20.253 ms = 0.50 Gcells/s.)
+
+3. 60-Second Continuous Live Stream: PYNQ-Z1 (`pynq1`) -> GbE -> Jetson AGX Orin (`jetson`)
+-------------------------------------------------------------------------------------------
+Sysctl prerequisite on Jetson AGX Orin:
+  sudo sysctl -w net.core.rmem_max=33554432 net.core.rmem_default=16777216
+  sudo /usr/bin/jetson_clocks
+
+3A. Baseline 5-Second Live Stream WITHOUT `jetson_clocks` (Dynamic DVFS, `MODE_50W`):
+  [ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.68:5004
+  [ZYNQ-STREAMER] Sent 5000 frames (20560000 bytes) in 5.043 s (32.619 Mbit/s)
+  [ZYNQ-STREAMER] irq_count=625, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796732357502098748 ns, ptp_last=1796732362542321271 ns
+
+  === Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+    Valid SDR3 frames : 5000 (processed on GPU: 5000)
+    Lost UDP frames   : 0 | Ring overruns: 0
+    Malformed frames  : 0
+    L1 wake frames    : 5000 | CFAR hit frames: 4986
+    Stage Latencies (ms) [p50 / p99 / p99.9]:
+      Window + cuFFT  : 0.0485 / 0.0585 / 0.0830 ms
+      2D CA-CFAR SAT  : 0.2145 / 0.2191 / 0.2223 ms
+      Total GPU exec  : 0.2633 / 0.2741 / 0.3012 ms
+      Host RX->GPIO   : 0.4082 / 1.3646 / 1.4662 ms (frame budget <= 1.6400 ms)
+      2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+  [STREAM] PASS (0 lost packets, 0 ring overruns)
+
+3B. Full 60-Second Live Stream WITH `sudo jetson_clocks` (`MODE_50W`, 60,000 Frames = 246.72 MB):
+  [ZYNQ-STREAMER] Started on /dev/pynq-sdr-ring (FCLK1=65000000 Hz, ring=0x1c000000+8192 KiB, PHC=/dev/ptp0) -> 192.168.68.68:5004
+  [ZYNQ-STREAMER] Sent 60000 frames (246720000 bytes) in 60.482 s (32.634 Mbit/s)
+  [ZYNQ-STREAMER] irq_count=8125, seq_gaps=0, ring_overruns=0, bad_ptp=0, ptp_first=1796732366425128532 ns, ptp_last=1796732426918889515 ns
+
+  === Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+    Valid SDR3 frames : 60000 (processed on GPU: 60000)
+    Lost UDP frames   : 0 | Ring overruns: 0
+    Malformed frames  : 0
+    L1 wake frames    : 60000 | CFAR hit frames: 59986
+    Stage Latencies (ms) [p50 / p99 / p99.9]:
+      Window + cuFFT  : 0.0241 / 0.0266 / 0.0379 ms
+      2D CA-CFAR SAT  : 0.1264 / 0.1294 / 0.1312 ms
+      Total GPU exec  : 0.1507 / 0.1549 / 0.1665 ms
+      Host RX->GPIO   : 0.1961 / 0.5619 / 0.5787 ms (frame budget <= 1.6400 ms)
+      2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+  [STREAM] PASS (0 lost packets, 0 ring overruns)
+
+  Hardware Timing Breakdown (60,000 live frames):
+    - Exact 256-sample DDC frame window at 253.90625 kSPS : 1.008246 ms
+      (Measured PHC delta = (1796732426918889515 - 1796732366425128532) / 59999 = 1,008,246.1538 ns;
+       kernel `irq_count=8125` is cumulative across run 3A [625] + run 3B [7,500], exact 1 IRQ / 8 frames)
+    - Orin RX socket -> LPDDR5 Zero-Copy -> cuFFT -> 2D CA-CFAR -> GPIO sink:
+      p50 = 0.1961 ms, p99 = 0.5619 ms, p99.9 = 0.5787 ms
+    - Total RF-window-start to CFAR-decision latency:
+      p50 = 1.2043 ms, p99 = 1.5701 ms, p99.9 = 1.5869 ms (well within <= 1.6400 ms budget).
+
+4. Physical Tegra234 `GPIO_V2_LINE_SET_VALUES_IOCTL` Verification (`Pin 35` = `gpiochip0` line 53)
+--------------------------------------------------------------------------------------------------
+Verbatim Output (`--gpio-chip /dev/gpiochip0 --gpio-line 53`, 3.0 s = 2,975 frames):
+  === Zero-Copy UDP + cuFFT Welch + 2D CA-CFAR Live Stream Report ===
+    Valid SDR3 frames : 2975 (processed on GPU: 2975)
+    Lost UDP frames   : 0 | Ring overruns: 0
+    Malformed frames  : 0
+    L1 wake frames    : 60 | CFAR hit frames: 156
+    Stage Latencies (ms) [p50 / p99 / p99.9]:
+      Window + cuFFT  : 0.0236 / 0.0331 / 0.0403 ms
+      2D CA-CFAR SAT  : 0.0292 / 0.0353 / 0.0383 ms
+      Total GPU exec  : 0.0530 / 0.0634 / 0.0729 ms
+      Host RX->GPIO   : 0.0777 / 0.0963 / 0.1229 ms (frame budget <= 1.6400 ms)
+      2D-CFAR window  : 7 frames lookahead (~7.058 ms symmetric 15x27 window)
+  [STREAM] PASS (0 lost packets, 0 ring overruns)

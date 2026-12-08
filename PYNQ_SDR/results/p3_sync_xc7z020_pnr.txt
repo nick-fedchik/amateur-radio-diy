@@ -1,0 +1,70 @@
+================================================================================
+OpenXC7 Synthesis, PnR & Live Silicon Report — p3_sync_ps7_top (#3)
+Target Device : Xilinx Zynq-7020 (xc7z020clg400-1, Digilent PYNQ-Z1 Rev. C)
+Toolchain     : Yosys (`synth_xilinx -flatten -abc9 -arch xc7`) +
+                nextpnr-xilinx (OpenXC7) + prjxray `xc7frames2bit` + `enable_xadc_vaux_frames.py`
+Clock Target  : 65.000 MHz (`PS7 FCLKCLK[1]`, IOPLL/ARMPLL / 20)
+Kernel ABI    : Linux 7.3.7 PREEMPT_RT (`CONFIG_IO_STRICT_DEVMEM=y`, `/dev/pynq-sdr-ring` 'SDR1'
+                subcore `0x5359` 'SY', child magic `0x50335359` 'P3SY')
+================================================================================
+
+1. Resource Utilization (`xc7z020clg400-1`)
+-------------------------------------------
+  SLICE_LUTX :  2,307 / 106,400 ( 2.17% of nextpnr LUT5/LUT6 bels; ~4.34% of 53,200 physical LUT6)
+  SLICE_FFX  :  1,171 / 106,400 ( 1.10%)
+  RAMB36E1   :      0 /     140 ( 0.00%)
+  DSP48E1    :      0 /     220 ( 0.00%)
+  PS7        :      1 /       1 (100.0%)
+
+2. Static Timing Closure (`nextpnr-xilinx`)
+-------------------------------------------
+  Clock domain `clk_65m` : Max frequency = 77.85 MHz (PASS at 65.00 MHz, +19.8% margin)
+  Bank 35 VAUX switches  : Patched frames `0x000024a6` & `0x000024a7` (bits 35 & 91)
+  Bitstream (`zynq .bin`): 4,045,564 bytes (`SHA256: 1f1562412c1074b01b546549124e9303e1a5ab0e7e375a79c82959b808fc8e2d`)
+
+3. Live Zynq-7020 Silicon Verification (`pynq1`, `192.168.68.81`)
+-----------------------------------------------------------------
+Cold-check state immediately after `modprobe pynq_fpga_ovl dtbo=pynq-z1-sdr.dtbo`:
+  === PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+    FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+    Child Magic       : 0x50335359 ("P3SY")
+    CTRL / STATUS     : 0x0000000c / 0x00000008 (enable=0, burst_mode=0, burst_done=0)
+    1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=0
+    WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=0 / target=10000
+    CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+
+Post-burst verification (`zynq_p3_sync_ctl --burst 1000 --wake-khz 1.0 --wake-width-us 10.0`):
+  === PYNQ-Z1 #3 Heterogeneous Sync Generator Status ===
+    FPGA ID / Subcore : 0x53445231 / 0x5359 ("SY"), FCLK1=65000000 Hz
+    Child Magic       : 0x50335359 ("P3SY")
+    CTRL / STATUS     : 0x0000000f / 0x0000000d (enable=1, burst_mode=1, burst_done=1)
+    1PPS (T16 / IO10) : period=65000000 cyc (1.000000 s), width=6500000 cyc (100.000 ms), emitted=2
+    WAKE (V18 / IO9)  : period=65000 cyc (1000.000 us), width=650 cyc (10.000 us), emitted=1000 / target=1000
+    CFAR (U17 / IO7)  : captured=0, last_rtt=0 cyc (0.000 us)
+
+Hardware Finding on Unconnected `U17` (`IO7` / `CFAR_HIT`):
+  `STATUS[3]` (`cfar_sync = 1` -> `0x08` cold / `0x0d` post-burst) shows that unconnected `U17` floats high
+  on OpenXC7 (`nextpnr-xilinx` does not emit internal `IOB33 PULLDOWN` fasm bits; `cfar_count` stays `0`
+  because no rising edge occurs). When wiring `TXS0108E` (whose internal 10 kOhm / 40 kOhm pull-ups also
+  idle high), drive `CFAR_HIT` actively low from Orin `Pin 35` (`GPIO_V2_LINE_FLAG_OUTPUT` initialized to `0`)
+  before arming `--burst` so rising-edge RTT capture starts from a deterministic `0` level.
+
+4. Verified Jetson AGX Orin DevKit (`P3737` Carrier, R36.4.7) 40-Pin Header Pinout & Safety Notes
+-------------------------------------------------------------------------------------------------
+Extracted directly on `jetson` (`192.168.68.68`) via `/opt/nvidia/jetson-io/config-by-pin.py`,
+`gpioinfo`, and `/proc/device-tree` (`p3737-0000+p3701-0005`):
+
+  | 40-Pin | Signal Role | Tegra234 Pad | Linux chardev v2 | Default Boot Mux | Action Before Wiring |
+  |---:|---|---|---|---|---|
+  | Pin 29 | `WAKE_IRQ` (PYNQ V18 -> Orin) | `can0_din_paa1` (`PAA.01`) | `/dev/gpiochip1` line `1` | `can0_din` (input) | Safe input (`--chip /dev/gpiochip1 --line 1`) |
+  | Pin 31 | `1PPS` (PYNQ T16 -> Orin) | `can0_dout_paa0` (`PAA.00`) | `/dev/gpiochip1` line `0` | `can0_dout` (**SFIO TX!**) | Disable `mttcan` / mux `PAA.00` to GPIO input BEFORE wiring! |
+  | Pin 33 | `SPARE` / Aux Sync | `can1_dout_paa2` (`PAA.02`) | `/dev/gpiochip1` line `2` | `can1_dout` (**SFIO TX!**) | Keep unconnected or mux `PAA.02` to GPIO input |
+  | Pin 35 | `CFAR_HIT` (Orin -> PYNQ U17) | `soc_gpio44_pi2` (`PI.02`) | `/dev/gpiochip0` line `53` | `unused` (tristated) | Ready for `--gpio-chip /dev/gpiochip0 --gpio-line 53` |
+
+  Carrier Voltage Domain Note (`P3737` Carrier Jumper `J514`):
+  - Bare Jetson AGX Orin module SoC pads are 1.8 V CMOS (non-3.3V-tolerant), while the P3737
+    Developer Kit carrier places onboard TXB0108 level shifters on general 40-pin GPIO lines
+    powered by `hdr40_vdd_3v3` (jumper `J514`: pins 1-2 = 3.3 V default, pins 2-3 = 1.8 V),
+    and routes Pins 29/31/33/37 to the AON CAN I/O block (`PAA.00..03`).
+  - Always measure Pin 1 (3.3 V) and Pin 29/31/35 VCCA rail on your carrier (`J514` setting)
+    during the cold-check step BEFORE connecting the TXS0108E + 4x 220 Ohm interposer!

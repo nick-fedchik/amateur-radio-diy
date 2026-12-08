@@ -38,6 +38,15 @@ def test_quadrature_wav_orthogonality_and_headroom(tmp_path: Path) -> None:
         irr_stim_db = 10.0 * math.log10(spec[k0] / (spec[-k0] + 1e-30))
         assert irr_stim_db > 85.0
 
+    # Verify conjugate polarity (R = -sin) places energy strictly at -f_hz with fade-in/out enabled
+    neg = synthesize_quadrature_pcm16(10000.0, sample_rate_hz=fs, duration_s=0.25, amp_dbfs=-1.0, conjugate=True, fade_ms=10.0)
+    assert neg[0, 0] == 0 and neg[0, 1] == 0
+    mid = neg[2400:-2400]  # 19,200 samples = exact 2,000 cycles of 10 kHz at 96 kSPS
+    z_neg = mid[:, 0].astype(np.float64) + 1j * mid[:, 1].astype(np.float64)
+    spec_neg = np.abs(np.fft.fft(z_neg)) ** 2
+    k_neg = int(round(10000.0 * mid.shape[0] / fs))
+    assert 10.0 * math.log10(spec_neg[-k_neg] / (spec_neg[k_neg] + 1e-30)) > 85.0
+
 
 def test_c11_capture_and_irr_curve_across_2_to_20_khz(tmp_path: Path) -> None:
     bin_path = tmp_path / "xadc_iq_capture"

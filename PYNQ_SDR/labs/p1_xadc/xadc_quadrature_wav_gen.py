@@ -18,8 +18,10 @@ def synthesize_quadrature_pcm16(
     sample_rate_hz: int = 96000,
     duration_s: float = 2.0,
     amp_dbfs: float = -1.0,
+    conjugate: bool = False,
+    fade_ms: float = 0.0,
 ) -> np.ndarray:
-    """Return interleaved int16 array of shape (N, 2) with L=cos(2*pi*f*t), R=sin(2*pi*f*t)."""
+    """Return interleaved int16 array of shape (N, 2) with L=cos(2*pi*f*t), R=+-sin(2*pi*f*t)."""
     if freq_hz <= 0.0 or freq_hz >= 0.5 * sample_rate_hz:
         raise ValueError(f"Frequency {freq_hz} Hz violates Nyquist for Fs={sample_rate_hz} Hz")
     if amp_dbfs > 0.0:
@@ -30,8 +32,16 @@ def synthesize_quadrature_pcm16(
     t = np.arange(num_samples, dtype=np.float64) / float(sample_rate_hz)
     phase = 2.0 * math.pi * freq_hz * t
 
-    i_ch = np.rint(scale * np.cos(phase)).clip(-32767, 32767).astype(np.int16)
-    q_ch = np.rint(scale * np.sin(phase)).clip(-32767, 32767).astype(np.int16)
+    env = np.ones(num_samples, dtype=np.float64)
+    n_fade = min(int(round(fade_ms * 1.0e-3 * sample_rate_hz)), num_samples // 4)
+    if n_fade > 1:
+        ramp = 0.5 * (1.0 - np.cos(math.pi * np.arange(n_fade, dtype=np.float64) / float(n_fade - 1)))
+        env[:n_fade] = ramp
+        env[-n_fade:] = ramp[::-1]
+
+    q_sign = -1.0 if conjugate else 1.0
+    i_ch = np.rint(scale * env * np.cos(phase)).clip(-32767, 32767).astype(np.int16)
+    q_ch = np.rint(scale * env * q_sign * np.sin(phase)).clip(-32767, 32767).astype(np.int16)
     return np.column_stack((i_ch, q_ch))
 
 
@@ -69,9 +79,16 @@ def write_stereo_wav(path: Path, stereo_pcm16: np.ndarray, sample_rate_hz: int) 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=Path("wav_stimuli"))
-    parser.add_argument("--fs", type=int, default=96000, help="Audio sample rate in Hz (default: 96000)")
+    parser.add_argument(
+        "--fs",
+        type=int,
+        nargs="+",
+        default=[96000],
+        help="One or more audio sample rates in Hz (e.g. --fs 48000 96000)",
+    )
     parser.add_argument("--duration", type=float, default=5.0, help="Seconds per tone (default: 5.0)")
     parser.add_argument("--amp-dbfs", type=float, default=-1.0, help="Peak level in dBFS (default: -1.0)")
+    parser.add_argument("--fade-ms", type=float, default=10.0, help="Click-free raised-cosine fade in ms")
     parser.add_argument(
         "--freqs",
         type=float,
@@ -81,17 +98,27 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    for f_hz in args.freqs:
-        pcm = synthesize_quadrature_pcm16(f_hz, args.fs, args.duration, args.amp_dbfs)
-        out_path = args.out_dir / f"iq_quad_{int(round(f_hz))}Hz_{args.fs}sps.wav"
-        write_stereo_wav(out_path, pcm, args.fs)
-        print(f"[WAV-GEN] Wrote {out_path} ({pcm.shape[0]} stereo frames, {args.amp_dbfs:.1f} dBFS)")
+    for fs in args.fs:
+        for f_hz in args.freqs:
+            pcm = synthesize_quadrature_pcm16(
+                f_hz, fs, args.duration, args.amp_dbfs, conjugate=False, fade_ms=args.fade_ms
+            )
+            out_path = args.out_dir / f"iq_quad_{int(round(f_hz))}Hz_{fs}sps.wav"
+            write_stereo_wav(out_path, pcm, fs)
+            print(f"[WAV-GEN] Wrote {out_path} ({pcm.shape[0]} stereo frames, {args.amp_dbfs:.1f} dBFS)")
 
-    for ch in ("left", "right"):
-        iso = synthesize_isolation_pcm16(ch, 1000.0, args.fs, args.duration, args.amp_dbfs)
-        iso_path = args.out_dir / f"trs_check_{ch}_only_1000Hz_{args.fs}sps.wav"
-        write_stereo_wav(iso_path, iso, args.fs)
-        print(f"[WAV-GEN] Wrote {iso_path} (TRS 3.5mm isolation tone)")
+        neg = synthesize_quadrature_pcm16(
+            10000.0, fs, args.duration, args.amp_dbfs, conjugate=True, fade_ms=args.fade_ms
+        )
+        neg_path = args.out_dir / f"iq_neg_10000Hz_{fs}sps.wav"
+        write_stereo_wav(neg_path, neg, fs)
+        print(f"[WAV-GEN] Wrote {neg_path} (conjugate -10 kHz polarity check)")
+
+        for ch in ("left", "right"):
+            iso = synthesize_isolation_pcm16(ch, 1000.0, fs, args.duration, args.amp_dbfs)
+            iso_path = args.out_dir / f"trs_check_{ch}_only_1000Hz_{fs}sps.wav"
+            write_stereo_wav(iso_path, iso, fs)
+            print(f"[WAV-GEN] Wrote {iso_path} (TRS 3.5mm isolation tone)")
     return 0
 
 
