@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Native KiCad 11 (`kipy` + `kicad11-cli`) Schematic & 2-Layer RF PCB Generator for `PYNQ_SDR`.
+"""Native KiCad 11 (`kipy` + `kicad11-cli`) Schematic, 2.54 mm FR4 Perfboard & 3D Bench Generator for `PYNQ_SDR`.
 
-Builds, verifies (`0 ERC`, `0 DRC`, `0 unconnected`, `0 --schematic-parity`), and exports all 5
-custom 2-layer RF / Zynq-7020 FPGA / Jetson AGX Orin PCBs for the PYNQ-Z1 DIY SDR series:
-  1. `p1-xadc`        -> `pynq-sdr-p1-xadc`        (Baseband/VLF 400 kHz LPF + 0.5V XADC Bias + GbE)
-  2. `p1-ad9226`      -> `pynq-sdr-p1-ad9226`      (0.1-30 MHz Direct-Sampling HF SDR: 7-Pole LPF + AD9226 + LT3042 + Si5351A)
-  3. `p2-vna-tx`      -> `pynq-sdr-p2-vna-tx`      (Full-Duplex VNA & TX Exciter: AD9708 DAC + 50R Bridge + AD9226 RX)
-  4. `p2-uhf-4ghz`    -> `pynq-sdr-p2-uhf-4ghz`    (0.4-4.4 GHz Downconverter: SPF5189Z + ADF4351 + ADE-25MH + 78 MHz BPF + Shield)
-  5. `p3-hetero-sync` -> `pynq-sdr-p3-hetero-sync` (Heterogeneous Zynq + Jetson AGX Orin 64GB + Cat6A + TXS0108E + LogicTracer)
+Builds, verifies (`0 ERC`, `0 DRC`, `0 unconnected`, `0 --schematic-parity`, `0 off-grid vias`),
+and exports all 5 auxiliary 2.54 mm fiberglass (`склотекстоліт FR4`) perfboard assemblies from
+`https://arduino.ua/cat164-maketnie-plati-pod-paiky` paired with an ordinary standalone
+**Digilent PYNQ-Z1** (`https://digilent.com/reference/programmable-logic/pynq-z1/reference-manual`):
+
+  1. `p1-xadc`        -> `SKV230` (`50x70 mm`, `24x18`) Dual I/Q XADC Anti-Aliasing & +1.65 V Bias Front-End
+  2. `p1-ad9226`      -> `SKV232` (`70x90 mm`, `31x26`) 0.1-30 MHz HF Direct-Sampling SDR (`AD9226` + `LT3042` + `Si5351A`)
+  3. `p2-vna-tx`      -> `SKV173` (`80x120 mm`, `42x30`) Full-Duplex HF TX Exciter & 50R Return-Loss Bridge VNA
+  4. `p2-uhf-4ghz`    -> `SKV173` (`80x120 mm`, `42x30`) 0.4-4.4 GHz Downconverter (`SPF5189Z` + `ADE-25MH` + `ADF4351` + 78 MHz IF)
+  5. `p3-hetero-sync` -> `SKV230` (`50x70 mm`, `24x18`) 3.3V<->1.8V Sync Bridge (`TXS0108E` on `SKV442`) between PYNQ-Z1, Jetson AGX Orin & RP2040
 
 Strictly executes via `/home/mfedchyk/opt/kicad-11/venv/bin/python` without touching `/tmp`.
 """
@@ -15,9 +18,9 @@ Strictly executes via `/home/mfedchyk/opt/kicad-11/venv/bin/python` without touc
 from __future__ import annotations
 
 from contextlib import contextmanager
-import math
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -32,6 +35,7 @@ sys.path.insert(0, str(THIS_DIR))
 
 import kipy_engine11 as ke
 import pynqsdr_lib11 as plib
+from perfboard_router11 import PerfboardPcbHelper
 from kipy.common_types import Vector2
 from kipy.proto.board.board_types_pb2 import BoardLayer as BL
 from kipy.proto.common.types.enums_pb2 import HorizontalAlignment
@@ -42,18 +46,26 @@ from kipy.proto.schematic.schematic_types_pb2 import (
 from kipy.schematic_types import LocalLabel
 from kipy.server import KiCadServer
 from kipy_engine11 import (
-    KipyBoard,
     KipySchematic,
     calc_pin_pos,
     export_project_outputs,
-    g,
     open_project_pair,
     v2,
     verify_erc_and_drc,
 )
 
 
-def _fixed_sch_label(self: KipySchematic, name: str, pt: Vector2, angle_deg: float = 0.0, size_mm: float = 1.27) -> None:
+def g(mm_val: float) -> float:
+    """Snap a millimeter coordinate onto KiCad's exact 1.27 mm (50 mil) schematic grid."""
+    return round(round(mm_val / 1.27) * 1.27, 4)
+
+
+def v2n(x_nm: float, y_nm: float) -> Vector2:
+    """Build a `Vector2` directly from nanometer coordinates (such as `pin.x`, `pin.y`)."""
+    return Vector2.from_xy(int(round(x_nm)), int(round(y_nm)))
+
+
+def _fixed_sch_label(self: KipySchematic, name: str, pt: Vector2, angle_deg: float = 0.0, size_mm: float = 1.15) -> None:
     lb = LocalLabel()
     lb.text.value = name
     lb.position = pt
@@ -109,10 +121,16 @@ def _fixed_kipy_place(
     inst.attributes.exclude_from_board = exclude_board
     inst.attributes.exclude_from_bill_of_materials = exclude_bom
 
-    rel_txt_ang = 90.0 if ori in (SSO.SSO_90, SSO.SSO_270) else 0.0
+    rotated_90 = ori in (SSO.SSO_90, SSO.SSO_270)
+    rel_txt_ang = 90.0 if rotated_90 else 0.0
+    # At SSO_90 (90+90=180) and SSO_180 (180+0=180), world left/right justification is inverted;
+    # at SSO_0 (0+0=0) and SSO_270 (270+90=360), world left/right justification is normal!
+    invert_ha = ori in (SSO.SSO_90, SSO.SSO_180)
+    ha_extend_left = HorizontalAlignment.HA_LEFT if invert_ha else HorizontalAlignment.HA_RIGHT
+    ha_extend_right = HorizontalAlignment.HA_RIGHT if invert_ha else HorizontalAlignment.HA_LEFT
     align_map = {
-        "L": HorizontalAlignment.HA_LEFT,
-        "R": HorizontalAlignment.HA_RIGHT,
+        "L": ha_extend_right,
+        "R": ha_extend_left,
         "C": HorizontalAlignment.HA_CENTER,
     }
 
@@ -126,7 +144,7 @@ def _fixed_kipy_place(
             ref_align or "",
             HorizontalAlignment.HA_CENTER
             if abs(ref_off[0]) < 0.05
-            else (HorizontalAlignment.HA_RIGHT if ref_off[0] < 0 else HorizontalAlignment.HA_LEFT),
+            else (ha_extend_left if ref_off[0] < 0 else ha_extend_right),
         )
 
     inst.value_field.visible = not hide_val
@@ -139,7 +157,7 @@ def _fixed_kipy_place(
             val_align or "",
             HorizontalAlignment.HA_CENTER
             if abs(val_off[0]) < 0.05
-            else (HorizontalAlignment.HA_RIGHT if val_off[0] < 0 else HorizontalAlignment.HA_LEFT),
+            else (ha_extend_left if val_off[0] < 0 else ha_extend_right),
         )
 
     inst.proto.ClearField("definition")
@@ -167,10 +185,15 @@ KiCadServer._generate_socket_path = staticmethod(_workspace_socket_path)
 CUSTOM_SYMS = [("PYNQSDR", SYM_LIB)]
 CUSTOM_FPS = [("PYNQSDR", FP_LIB)]
 
-
-# ---------------------------------------------------------------------------
-# Workspace-Local Verification & Export Wrappers (Zero `/tmp` File Usage)
-# ---------------------------------------------------------------------------
+# Dupont cable color palette for 3D lab bench scenes
+W_RED = (0.86, 0.16, 0.16)
+W_BLK = (0.15, 0.16, 0.18)
+W_YEL = (0.92, 0.74, 0.12)
+W_BLU = (0.16, 0.46, 0.86)
+W_GRN = (0.16, 0.68, 0.34)
+W_ORG = (0.92, 0.46, 0.12)
+W_PUR = (0.58, 0.28, 0.82)
+W_CYN = (0.14, 0.72, 0.78)
 
 
 @contextmanager
@@ -193,10 +216,19 @@ def _reset_scratch(sub: str) -> pathlib.Path:
     return d
 
 
-def verify_board_strict(sch_path: pathlib.Path, pcb_path: pathlib.Path) -> Tuple[str, str]:
-    """Run `verify_erc_and_drc` + `--severity-all --schematic-parity` locally inside `SCRATCH_DIR`."""
+def verify_board_strict(
+    sch_path: pathlib.Path,
+    pcb_path: pathlib.Path,
+    fr4_origin: Tuple[float, float],
+) -> None:
+    """Run strict ERC + DRC + `--schematic-parity` + `0 off-grid vias` verification."""
     with _local_tempdir():
-        verify_erc_and_drc(sch_path, pcb_path)
+        verify_erc_and_drc(
+            sch_path,
+            pcb_path,
+            fr4_grid_origin_mm=fr4_origin,
+            fr4_pitch_mm=plib.PITCH,
+        )
 
     wd = _reset_scratch(f"verify_{pcb_path.stem}")
     erc_rpt = wd / "erc.rpt"
@@ -229,7 +261,35 @@ def verify_board_strict(sch_path: pathlib.Path, pcb_path: pathlib.Path) -> Tuple
     drc_txt = drc_rpt.read_text(encoding="utf-8") if drc_rpt.exists() else ""
     if p_drc.returncode != 0:
         raise RuntimeError(f"DRC / Parity FAILED for {pcb_path.name}:\n{p_drc.stdout}\n{p_drc.stderr}\n{drc_txt}")
-    return erc_txt, drc_txt
+
+
+def _tune_board_zone_svg(svg_path: pathlib.Path, fill_opacity: float, add_outline: bool) -> None:
+    """Tune `B.Cu` ground-plane polygon visibility separately for `-top.svg` vs `-bottom-mirrored.svg`."""
+    import xml.etree.ElementTree as ET
+
+    ET.register_namespace("", "http://www.w3.org/2000/svg")
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    tree = ET.parse(svg_path)
+    root = tree.getroot()
+    ns_svg = "{http://www.w3.org/2000/svg}"
+    changed = False
+    for pel in root.iter(f"{ns_svg}path"):
+        st = pel.attrib.get("style", "")
+        d_str = pel.attrib.get("d", "")
+        if len(d_str) > 2500 and "fill-rule:evenodd" in st.replace(" ", "").lower():
+            new_st = re.sub(r"fill-opacity\s*:\s*[0-9.]+", f"fill-opacity:{fill_opacity:.4f}", st, flags=re.IGNORECASE)
+            if add_outline:
+                new_st = re.sub(
+                    r"stroke\s*:\s*none",
+                    "stroke:#3D6E9E; stroke-width:0.1300; stroke-opacity:0.5500",
+                    new_st,
+                    flags=re.IGNORECASE,
+                )
+            pel.set("style", new_st)
+            changed = True
+    if changed:
+        xml_str = ET.tostring(root, encoding="unicode")
+        svg_path.write_text('<?xml version="1.0" encoding="UTF-8"?>\n' + xml_str + "\n", encoding="utf-8")
 
 
 def export_outputs_local(
@@ -238,9 +298,8 @@ def export_outputs_local(
     docs_base: str,
     sch_png_path: pathlib.Path,
     board_png_specs: Sequence[Tuple[pathlib.Path, Optional[Tuple[float, float, float, float]]]],
-    render_3d_specs: Sequence[Dict],
 ) -> None:
-    """Delegate to `kipy_engine11.export_project_outputs` inside `_local_tempdir()`."""
+    """Delegate schematic/board SVG/PDF/PNG export to `kipy_engine11` inside `_local_tempdir()`."""
     with _local_tempdir():
         export_project_outputs(
             sch_path=sch_path,
@@ -248,2252 +307,1443 @@ def export_outputs_local(
             docs_base=docs_base,
             sch_png_path=sch_png_path,
             board_png_specs=board_png_specs,
-            render_3d_specs=render_3d_specs,
+            render_3d_specs=[],
+        )
+        top_svg = DOCS_KICAD11 / f"{docs_base}-top.svg"
+        bot_svg = DOCS_KICAD11 / f"{docs_base}-bottom-mirrored.svg"
+        if top_svg.exists():
+            _tune_board_zone_svg(top_svg, fill_opacity=0.045, add_outline=False)
+            for out_png, crop_mm in board_png_specs:
+                if crop_mm is None:
+                    ke.svg_to_png(top_svg, out_png, width_px=2200)
+        if bot_svg.exists():
+            _tune_board_zone_svg(bot_svg, fill_opacity=0.26, add_outline=True)
+
+
+def render_bench_3d_png(
+    pcb_path: pathlib.Path,
+    out_png: pathlib.Path,
+    rotate: str = "-34,0,22",
+    zoom: float = 0.42,
+    pivot_cm: str = "",
+) -> None:
+    """Raytrace FR4 perfboard + Digilent PYNQ-Z1 + millimeter cutting mat onto `#FAF9F5` paper."""
+    if "--skip-3d" in sys.argv and out_png.exists():
+        return
+    with _local_tempdir():
+        ke.render_pcb_3d_png(
+            pcb_path=pcb_path,
+            out_png=out_png,
+            width=2600,
+            height=1800,
+            rotate=rotate,
+            zoom=zoom,
+            pivot=pivot_cm or None,
+            floor=False,
+            pad_px=40,
         )
 
 
 # ---------------------------------------------------------------------------
-# Precision RF PCB Routing & Clearance-Checked Via-Stitching Helper
+# Ergonomic A4 Schematic Stub & Power Wiring Helpers
 # ---------------------------------------------------------------------------
 
 
-def _pt_seg_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
-    dx, dy = x2 - x1, y2 - y1
-    l2 = dx * dx + dy * dy
-    if l2 < 1e-9:
-        return math.hypot(px - x1, py - y1)
-    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
-    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+def stub_label(
+    sch: KipySchematic,
+    pt: Vector2,
+    net: str,
+    side: str,
+    stub_mm: float = 5.08,
+    size_mm: float = 1.05,
+    with_pwr_flag: bool = False,
+) -> None:
+    """Draw an outward wire stub from pin `pt` and attach a cleanly oriented net label at its tip."""
+    px, py = round(pt.x / 1e6, 4), round(pt.y / 1e6, 4)
+    if side == "L":
+        tx, ty, ang = round(px - stub_mm, 4), py, 180.0
+    elif side == "R":
+        tx, ty, ang = round(px + stub_mm, 4), py, 0.0
+    elif side == "U":
+        tx, ty, ang = px, round(py - stub_mm, 4), 90.0
+    elif side == "D":
+        tx, ty, ang = px, round(py + stub_mm, 4), 270.0
+    else:
+        raise ValueError(f"Unknown stub side {side!r}")
+    sch.wire_mm(px, py, tx, ty)
+    sch.label_mm(net, tx, ty, angle_deg=ang, size_mm=size_mm)
+    if with_pwr_flag:
+        fx = g(px - 2.54 if side == "L" else px + 2.54)
+        p_flg = sch.pwr_flag(fx, g(py - 3.81))
+        sch.wire_mm(p_flg.x / 1e6, p_flg.y / 1e6, fx, py)
+        sch.junction_mm(fx, py)
 
 
-class RfPcbHelper:
-    """Wraps `KipyBoard` with pad-exact routing, SMD GND pad stitching, and safe GND via fences."""
-
-    def __init__(self, brd: KipyBoard, x1: float, y1: float, x2: float, y2: float, x_part: float) -> None:
-        self.brd = brd
-        self.x1 = x1
-        self.y1 = y1
-        self.x2 = x2
-        self.y2 = y2
-        self.x_part = x_part
-        self.non_gnd_segs: List[Tuple[float, float, float, float, float]] = []
-        self.vias_placed: List[Tuple[float, float, str]] = []
-
-    def xy(self, ref: str, num: str) -> Tuple[float, float]:
-        return self.brd.pad_xy_mm(ref, str(num))
-
-    def net(self, ref: str, num: str) -> str:
-        return self.brd.pad(ref, str(num)).net.name
-
-    def route_pts(
-        self,
-        pts: Sequence[Tuple[float, float]],
-        net_name: str,
-        layer: BL.ValueType = BL.BL_F_Cu,
-        width_mm: float = 0.40,
-    ) -> None:
-        self.brd.track_mm(pts, net_name, layer=layer, width_mm=width_mm)
-        if net_name != "GND":
-            for i in range(len(pts) - 1):
-                x1, y1 = pts[i]
-                x2, y2 = pts[i + 1]
-                self.non_gnd_segs.append((x1, y1, x2, y2, width_mm))
-
-    def route_pads(
-        self,
-        r1: str,
-        p1: str,
-        r2: str,
-        p2: str,
-        width_mm: float = 0.40,
-        layer: BL.ValueType = BL.BL_F_Cu,
-        mid_pts: Optional[Sequence[Tuple[float, float]]] = None,
-        hv_first: bool = True,
-    ) -> None:
-        a = self.xy(r1, p1)
-        b = self.xy(r2, p2)
-        n = self.net(r1, p1)
-        if mid_pts is not None:
-            pts = [a, *mid_pts, b]
-        elif abs(a[0] - b[0]) < 1e-3 or abs(a[1] - b[1]) < 1e-3:
-            pts = [a, b]
-        else:
-            m = (b[0], a[1]) if hv_first else (a[0], b[1])
-            pts = [a, m, b]
-        self.route_pts(pts, n, layer=layer, width_mm=width_mm)
-
-    def rf_pads(
-        self,
-        r1: str,
-        p1: str,
-        r2: str,
-        p2: str,
-        mid_pts: Optional[Sequence[Tuple[float, float]]] = None,
-        hv_first: bool = True,
-    ) -> None:
-        """Route 50-ohm microstrip (`0.85 mm` on `F.Cu`) between two RF pads."""
-        self.route_pads(r1, p1, r2, p2, width_mm=0.85, layer=BL.BL_F_Cu, mid_pts=mid_pts, hv_first=hv_first)
-
-    def sig_via_route(
-        self,
-        r1: str,
-        p1: str,
-        via1: Tuple[float, float],
-        via2: Tuple[float, float],
-        r2: str,
-        p2: str,
-        b_mid: Optional[Sequence[Tuple[float, float]]] = None,
-        width_mm: float = 0.40,
-    ) -> None:
-        """Route `F.Cu -> Via1 -> B.Cu -> Via2 -> F.Cu` cleanly for non-RF crossover."""
-        a = self.xy(r1, p1)
-        b = self.xy(r2, p2)
-        n = self.net(r1, p1)
-        self.route_pts([a, (via1[0], a[1]), via1], n, layer=BL.BL_F_Cu, width_mm=width_mm)
-        self.brd.via(via1[0], via1[1], n, dia_mm=0.80, drill_mm=0.40)
-        self.vias_placed.append((via1[0], via1[1], n))
-        b_pts = [via1, *(b_mid or []), via2]
-        self.route_pts(b_pts, n, layer=BL.BL_B_Cu, width_mm=width_mm)
-        self.brd.via(via2[0], via2[1], n, dia_mm=0.80, drill_mm=0.40)
-        self.vias_placed.append((via2[0], via2[1], n))
-        self.route_pts([via2, (via2[0], b[1]), b], n, layer=BL.BL_F_Cu, width_mm=width_mm)
-
-    def stitch_smd_gnd(self, ref: str, num: str, dx: float = 0.0, dy: float = 1.9) -> None:
-        """Connect an SMD `GND` pad directly to a local `GND` via into the solid `B.Cu` ground plane."""
-        px, py = self.xy(ref, num)
-        vx, vy = round(px + dx, 3), round(py + dy, 3)
-        self.brd.track_mm([(px, py), (vx, vy)], "GND", layer=BL.BL_F_Cu, width_mm=0.55)
-        self.brd.via(vx, vy, "GND", dia_mm=0.80, drill_mm=0.40)
-        self.vias_placed.append((vx, vy, "GND"))
-
-    def stitch_sma_gnd(self, ref: str) -> None:
-        """Stitch both outer `GND` lugs (`±3.2 mm` on left-edge `SMA_Edge_Launch`) to `B.Cu` ground."""
-        fp = self.brd.fps[ref]
-        gnd_pads = [p for p in fp.definition.pads if p.number == "2"]
-        cx = sum(p.position.x / 1e6 for p in gnd_pads) / max(1, len(gnd_pads))
-        cy = sum(p.position.y / 1e6 for p in gnd_pads) / max(1, len(gnd_pads))
-        for p in gnd_pads:
-            px, py = round(p.position.x / 1e6, 4), round(p.position.y / 1e6, 4)
-            sy = -1.9 if py < cy else 1.9
-            vx, vy = round(px + 0.8, 3), round(py + sy, 3)
-            self.brd.track_mm([(px, py), (vx, py), (vx, vy)], "GND", layer=BL.BL_F_Cu, width_mm=0.65)
-            self.brd.via(vx, vy, "GND", dia_mm=0.80, drill_mm=0.40)
-            self.vias_placed.append((vx, vy, "GND"))
-
-    def draw_board_frame_and_partition(
-        self,
-        title_str: str,
-        left_label: str = "ANALOG / RF FRONT-END",
-        right_label: str = "DIGITAL / ZYNQ-7020 FPGA",
-        ruler_offset_mm: float = 13.5,
-        lx_override: Optional[float] = None,
-        rx_override: Optional[float] = None,
-        title_x_override: Optional[float] = None,
-    ) -> None:
-        """Add `Edge.Cuts`, outer mm rulers, 3D silkscreen coordinate grid, and domain headers."""
-        self.brd.edge_rect(self.x1, self.y1, self.x2, self.y2, width_mm=0.18)
-        self.brd.add_pcb_grid_rulers(
-            self.x1,
-            self.y1,
-            self.x2,
-            self.y2,
-            step_mm=10.0,
-            ruler_offset_mm=ruler_offset_mm,
-            silk_grid_labels=True,
-        )
-        # Dashed partition line on F.SilkS (skipping any zones within 2.5 mm of copper pads)
-        pad_list = [
-            (p.position.x / 1e6, p.position.y / 1e6)
-            for fp in self.brd.fps.values()
-            for p in fp.definition.pads
-        ]
-        yy = self.y1 + 8.0
-        while yy + 2.2 <= self.y2 - 5.5:
-            y_mid = yy + 1.1
-            if all(math.hypot(self.x_part - px, y_mid - py) >= 2.8 for px, py in pad_list):
-                self.brd.line(self.x_part, yy, self.x_part, yy + 2.0, BL.BL_F_SilkS, width_mm=0.16)
-            yy += 3.6
-
-        lx = lx_override if lx_override is not None else 0.5 * (self.x1 + self.x_part)
-        rx = rx_override if rx_override is not None else 0.5 * (self.x_part + self.x2)
-        tx = title_x_override if title_x_override is not None else 0.5 * (self.x1 + self.x2)
-        self.brd.text(left_label, lx, self.y1 + 5.4, BL.BL_F_SilkS, size_mm=1.05, thickness_mm=0.16)
-        self.brd.text(right_label, rx, self.y1 + 5.4, BL.BL_F_SilkS, size_mm=1.05, thickness_mm=0.16)
-        self.brd.text(
-            title_str,
-            tx,
-            self.y2 - 3.6,
-            BL.BL_F_Fab,
-            size_mm=1.15,
-            thickness_mm=0.16,
-        )
-
-    def finish_with_gnd_pour_and_stitching(
-        self,
-        extra_candidates: Optional[Sequence[Tuple[float, float]]] = None,
-        max_vias: int = 24,
-    ) -> int:
-        """Add dual-layer `GND` copper pours and clearance-verified perimeter + RF-corridor `GND` vias."""
-        all_pads = [
-            (p.position.x / 1e6, p.position.y / 1e6, p.net.name)
-            for fp in self.brd.fps.values()
-            for p in fp.definition.pads
-        ]
-        # Build perimeter + RF-partition candidate grid
-        cands: List[Tuple[float, float]] = []
-        if extra_candidates:
-            cands.extend(extra_candidates)
-
-        # Top & bottom RF/Digital perimeter stitching rows
-        x = self.x1 + 8.0
-        while x <= self.x2 - 8.0:
-            cands.append((round(x, 2), round(self.y1 + 6.5, 2)))
-            cands.append((round(x, 2), round(self.y2 - 6.5, 2)))
-            x += 12.0
-
-        # Partition ground wall & RF corridor stitching
-        y = self.y1 + 12.0
-        while y <= self.y2 - 12.0:
-            cands.append((round(self.x_part - 2.6, 2), round(y, 2)))
-            cands.append((round(self.x1 + 6.5, 2), round(y, 2)))
-            y += 11.0
-
-        added = 0
-        for vx, vy in cands:
-            if added >= max_vias:
-                break
-            if not (self.x1 + 2.5 <= vx <= self.x2 - 2.5 and self.y1 + 2.5 <= vy <= self.y2 - 2.5):
-                continue
-            if abs(vx - self.x_part) < 1.8:
-                continue
-            # Check pad clearances
-            ok = True
-            for px, py, pnet in all_pads:
-                min_d = 2.6 if pnet == "GND" else 3.4
-                if math.hypot(vx - px, vy - py) < min_d:
-                    ok = False
-                    break
-            if not ok:
-                continue
-            # Check existing vias
-            if any(math.hypot(vx - ox, vy - oy) < 2.8 for ox, oy, _ in self.vias_placed):
-                continue
-            # Check non-GND copper segments
-            for sx1, sy1, sx2, sy2, sw in self.non_gnd_segs:
-                if _pt_seg_dist(vx, vy, sx1, sy1, sx2, sy2) < (2.2 + 0.5 * sw):
-                    ok = False
-                    break
-            if not ok:
-                continue
-
-            self.brd.via(vx, vy, "GND", dia_mm=0.80, drill_mm=0.40)
-            self.vias_placed.append((vx, vy, "GND"))
-            added += 1
-
-        self.brd.gnd_zone(
-            self.x1 + 0.6,
-            self.y1 + 0.6,
-            self.x2 - 0.6,
-            self.y2 - 0.6,
-            net_name="GND",
-            layers=(BL.BL_F_Cu, BL.BL_B_Cu),
-            clearance_mm=0.35,
-            min_thick_mm=0.22,
-        )
-        self.brd.finish()
-        return len([v for v in self.vias_placed if v[2] == "GND"])
+def stub_gnd(
+    sch: KipySchematic,
+    pt: Vector2,
+    side: str = "D",
+    drop_mm: float = 2.54,
+    with_pwr_flag: bool = False,
+) -> None:
+    """Connect pin `pt` cleanly to a `power:GND` symbol (optionally with inline `PWR_FLAG`)."""
+    px, py = round(pt.x / 1e6, 4), round(pt.y / 1e6, 4)
+    if side == "D":
+        gx, gy = px, round(py + drop_mm, 4)
+        sch.wire_mm(px, py, gx, gy)
+        sch.power("GND", gx, gy)
+    elif side == "L":
+        gx, gy = round(px - 2.54, 4), round(py + drop_mm, 4)
+        sch.wire_mm(px, py, gx, py)
+        sch.wire_mm(gx, py, gx, gy)
+        sch.power("GND", gx, gy)
+    elif side == "R":
+        gx, gy = round(px + 2.54, 4), round(py + drop_mm, 4)
+        sch.wire_mm(px, py, gx, py)
+        sch.wire_mm(gx, py, gx, gy)
+        sch.power("GND", gx, gy)
+    else:
+        raise ValueError(f"Unsupported GND stub side {side!r}")
+    if with_pwr_flag:
+        fx = round(gx - 3.81, 4)
+        p_flg = sch.pwr_flag(fx, gy)
+        sch.wire_mm(p_flg.x / 1e6, p_flg.y / 1e6, gx, gy)
+        sch.junction_mm(gx, gy)
 
 
-# ---------------------------------------------------------------------------
-# 1. `p1-xadc` — Baseband/VLF/IF 400 kHz LPF + 0.5V XADC Bias + GbE Daughterboard
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 1. `p1-xadc` — Dual I/Q XADC Front-End on `SKV230` (`50x70 mm`, `24x18`)
+# ===========================================================================
 
 
-def build_p1_xadc() -> Dict[str, object]:
-    proj_dir = THIS_DIR / "p1-xadc"
+def build_p1_xadc() -> Dict:
     stem = "p1-xadc"
     docs_base = "pynq-sdr-p1-xadc"
-    x1, y1, x2, y2 = 40.0, 40.0, 165.0, 110.0  # 125 x 70 mm
+    board_code = "SKV230"
+    spec = plib.PERF_SPECS[board_code]
+    ox, oy = spec["origin"]
 
-    with open_project_pair(
-        proj_dir=proj_dir,
-        stem=stem,
-        custom_sym_libs=CUSTOM_SYMS,
-        custom_fp_libs=CUSTOM_FPS,
-        title="PYNQ-Z1 SDR Part 1 (Stage 1) — XADC 1 MSPS Anti-Aliasing & 0.5V Bias Board",
-        comment1="5th-Order 400 kHz Chebyshev LPF + BAT54S Clamp + 0.5V VCM Divider + Cat6A GbE",
-    ) as (kicad, sch, brd, sp, pp):
-        # --- Schematic (A4 Landscape, 2.54 mm grid) ---
-        sch.section_box(g(7), g(14), g(59), g(56), "RF / VLF INPUT, ESD CLAMP & 5TH-ORDER 400 kHz LPF")
-        sch.section_box(g(61), g(10), g(83), g(56), "0.5V XADC COMMON-MODE BIAS")
-        sch.section_box(g(85), g(14), g(111), g(56), "ZYNQ-7020 XADC & CAT6A GbE")
+    def hole(c: int, r: int) -> Tuple[float, float]:
+        return (round(ox + (c - 1) * plib.PITCH, 4), round(oy + (r - 1) * plib.PITCH, 4))
 
-        # Input antenna (off-board) + J1 SMA 50R
-        sch.place("Device:Antenna", "AE1", "VLF_IF_IN", g(10), g(27), SSO.SSO_0, exclude_board=True, ref_off=(-3.5, -2.0), val_off=(-3.5, -4.5))
-        sch.place("PYNQSDR:SMA_50R", "J1", "SMA_50R", g(15), g(30), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.4))
-        sch.wire_ortho(sch.pin("AE1", "1"), sch.pin("J1", "1"), hv_first=False)
-        g_j1 = sch.power("GND", g(18), g(34), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J1", "2"), g_j1, hv_first=True)
+    bench_fp = plib.make_bench_3d_fp(
+        "p1_xadc",
+        board_code,
+        [
+            (hole(24, 8), "j4_pwr", 1, W_RED, 15.0),
+            (hole(24, 9), "j3_xadc", 1, W_YEL, 17.0),
+            (hole(24, 10), "j3_xadc", 2, W_CYN, 18.5),
+            (hole(24, 11), "j3_xadc", 3, W_BLK, 14.0),
+        ],
+    )
 
-        # 50R input termination R1 (49.9R) + Dual Schottky Clamps D1 (to +3V3) & D2 (from GND)
-        sch.place("Device:R", "R1", "49.9R", g(22), g(32.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_r1 = sch.power("GND", g(22), g(36), SSO.SSO_0)
-        sch.wire(sch.pin("R1", "2"), g_r1)
+    proj_dir = THIS_DIR / "p1-xadc"
+    with open_project_pair(proj_dir, stem, CUSTOM_SYMS, CUSTOM_FPS, min_clearance_mm=0.20, min_track_width_mm=0.20) as (
+        _kicad,
+        sch,
+        brd,
+        sp,
+        pp,
+    ):
+        sch.section_box(16, 18, 198, 174, "Макетна плата FR4 SKV230 (50x70 мм, 24x18): двоканальний I/Q вхід XADC та зміщення +1,65 В")
+        sch.section_box(204, 42, 282, 134, "Штатна плата Digilent PYNQ-Z1")
 
-        sch.place("Device:D_Schottky", "D1", "BAT54S", g(27), g(25.5), SSO.SSO_270, footprint="PYNQSDR:D_SOD323_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        p3v3_d1 = sch.power("+3V3", g(27), g(22), SSO.SSO_0)
-        sch.wire(sch.pin("D1", "1"), p3v3_d1)
+        # --- Channel I (`y = 48.26`) ---
+        j1 = sch.place("PYNQSDR:SMA_50R", "J1", "I_IN_50R", g(28), g(50.8), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j1["2"], "R", 2.54)
 
-        sch.place("Device:D_Schottky", "D2", "BAT54S", g(27), g(32.5), SSO.SSO_270, footprint="PYNQSDR:D_SOD323_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        g_d2 = sch.power("GND", g(27), g(36), SSO.SSO_0)
-        sch.wire(sch.pin("D2", "2"), g_d2)
+        d1 = sch.place("Device:D_Schottky", "D1", "1N5711", g(48.26), g(58.42), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span3V", ref_off=(3.8, -1.8), val_off=(3.8, 1.8))
+        d2 = sch.place("Device:D_Schottky", "D2", "1N5711", g(60.96), g(38.10), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span3V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+        l1 = sch.place("Device:L", "L1", "22uH", g(81.28), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span3H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c1 = sch.place("Device:C", "C1", "1.0uF_MKS2", g(101.60), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Film_Span2H", ref_off=(0, -4.8), val_off=(0, 4.8))
+        r3 = sch.place("Device:R", "R3", "10k", g(114.30), g(60.96), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        r5 = sch.place("Device:R", "R5", "820R", g(129.54), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span3H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c6 = sch.place("Device:C", "C6", "1.0nF_C0G", g(144.78), g(58.42), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
 
-        # 5th-Order Chebyshev 400 kHz LPF: C1 (6.8nF) - L1 (22uH) - C2 (12nF) - L2 (22uH) - C3 (6.8nF)
-        sch.place("Device:C", "C1", "6.8nF", g(32), g(32.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        g_c1 = sch.power("GND", g(32), g(36), SSO.SSO_0)
-        sch.wire(sch.pin("C1", "2"), g_c1)
+        sch.wire_ortho(j1["1"], l1["1"])
+        sch.wire_ortho(d1["1"], v2n(d1["1"].x, l1["1"].y))
+        sch.junction(v2n(d1["1"].x, l1["1"].y))
+        stub_gnd(sch, d1["2"], "D", 2.54)
+        sch.wire_ortho(d2["2"], v2n(d2["2"].x, l1["1"].y))
+        sch.junction(v2n(d2["2"].x, l1["1"].y))
+        stub_label(sch, d2["1"], "+3V3", "U", 2.54)
 
-        sch.place("Device:L", "L1", "22uH", g(36.5), g(29), SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_SMD", ref_off=(0, -3.4), val_off=(0, 3.4))
-        sch.place("Device:C", "C2", "12nF", g(41), g(32.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        g_c2 = sch.power("GND", g(41), g(36), SSO.SSO_0)
-        sch.wire(sch.pin("C2", "2"), g_c2)
+        sch.wire(l1["2"], c1["1"])
+        sch.wire(c1["2"], r5["1"])
+        sch.wire_ortho(r3["1"], v2n(r3["1"].x, c1["2"].y))
+        sch.junction(v2n(r3["1"].x, c1["2"].y))
 
-        sch.place("Device:L", "L2", "22uH", g(45.5), g(29), SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_SMD", ref_off=(0, -3.4), val_off=(0, 3.4))
-        sch.place("Device:C", "C3", "6.8nF", g(50), g(32.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        g_c3 = sch.power("GND", g(50), g(36), SSO.SSO_0)
-        sch.wire(sch.pin("C3", "2"), g_c3)
+        sch.wire_mm(r5["2"].x / 1e6, r5["2"].y / 1e6, 152.40, r5["2"].y / 1e6)
+        sch.label_mm("VAUX1_I", 152.40, r5["2"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        sch.wire_ortho(c6["1"], v2n(c6["1"].x, r5["2"].y))
+        sch.junction(v2n(c6["1"].x, r5["2"].y))
+        stub_gnd(sch, c6["2"], "D", 2.54)
 
-        # AC Coupling C4 (100nF)
-        sch.place("Device:C", "C4", "100nF", g(55.5), g(29), SSO.SSO_90, footprint="PYNQSDR:C_0805_RF", ref_off=(0, -3.8), val_off=(0, 3.8), ref_align="C", val_align="C")
+        # --- Channel Q (`y = 104.14`) ---
+        j2 = sch.place("PYNQSDR:SMA_50R", "J2", "Q_IN_50R", g(28), g(106.68), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j2["2"], "R", 2.54)
 
-        # Wire RF / LPF chain along y = g(29)
-        y_rf = g(29)
-        sch.wire_mm(sch.pin("J1", "1").x / 1e6, y_rf, sch.pin("L1", "1").x / 1e6, y_rf)
-        for ix, p_dn in ((22, sch.pin("R1", "1")), (27, sch.pin("D2", "1")), (32, sch.pin("C1", "1"))):
-            sch.wire_mm(g(ix), y_rf, g(ix), p_dn.y / 1e6)
-            sch.junction_mm(g(ix), y_rf)
-        sch.wire_mm(g(27), sch.pin("D1", "2").y / 1e6, g(27), y_rf)
+        d3 = sch.place("Device:D_Schottky", "D3", "1N5711", g(48.26), g(114.30), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span3V", ref_off=(3.8, -1.8), val_off=(3.8, 1.8))
+        d4 = sch.place("Device:D_Schottky", "D4", "1N5711", g(60.96), g(93.98), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span3V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+        l2 = sch.place("Device:L", "L2", "22uH", g(81.28), g(104.14), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span3H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c2 = sch.place("Device:C", "C2", "1.0uF_MKS2", g(101.60), g(104.14), ori=SSO.SSO_90, footprint="PYNQSDR:C_Film_Span2H", ref_off=(0, -4.8), val_off=(0, 4.8))
+        r4 = sch.place("Device:R", "R4", "10k", g(114.30), g(91.44), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        r6 = sch.place("Device:R", "R6", "820R", g(129.54), g(104.14), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span3H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c7 = sch.place("Device:C", "C7", "1.0nF_C0G", g(144.78), g(114.30), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
 
-        sch.wire(sch.pin("L1", "2"), sch.pin("L2", "1"))
-        sch.wire_mm(g(41), y_rf, g(41), sch.pin("C2", "1").y / 1e6)
-        sch.junction_mm(g(41), y_rf)
+        sch.wire_ortho(j2["1"], l2["1"])
+        sch.wire_ortho(d3["1"], v2n(d3["1"].x, l2["1"].y))
+        sch.junction(v2n(d3["1"].x, l2["1"].y))
+        stub_gnd(sch, d3["2"], "D", 2.54)
+        sch.wire_ortho(d4["2"], v2n(d4["2"].x, l2["1"].y))
+        sch.junction(v2n(d4["2"].x, l2["1"].y))
+        stub_label(sch, d4["1"], "+3V3", "U", 2.54)
 
-        sch.wire(sch.pin("L2", "2"), sch.pin("C4", "1"))
-        sch.wire_mm(g(50), y_rf, g(50), sch.pin("C3", "1").y / 1e6)
-        sch.junction_mm(g(50), y_rf)
+        sch.wire(l2["2"], c2["1"])
+        sch.wire(c2["2"], r6["1"])
+        sch.wire_ortho(r4["2"], v2n(r4["2"].x, c2["2"].y))
+        sch.junction(v2n(r4["2"].x, c2["2"].y))
+        sch.wire(r3["2"], r4["1"])
+        sch.wire_mm(r3["2"].x / 1e6, 76.20, 118.11, 76.20)
+        sch.junction_mm(r3["2"].x / 1e6, 76.20)
+        sch.label_mm("VBIAS_1V65", 118.11, 76.20, angle_deg=0.0, size_mm=1.05)
 
-        # Ferrite-Filtered 0.5V XADC Common-Mode Bias Network
-        p3v3_fb = sch.power("+3V3", g(64), g(14), SSO.SSO_0)
-        sch.place("Device:L_Ferrite", "FB1", "600R@100M", g(67.5), g(16), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire_ortho(p3v3_fb, sch.pin("FB1", "1"), hv_first=False)
+        sch.wire_mm(r6["2"].x / 1e6, r6["2"].y / 1e6, 152.40, r6["2"].y / 1e6)
+        sch.label_mm("VAUX9_Q", 152.40, r6["2"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        sch.wire_ortho(c7["1"], v2n(c7["1"].x, r6["2"].y))
+        sch.junction(v2n(c7["1"].x, r6["2"].y))
+        stub_gnd(sch, c7["2"], "D", 2.54)
 
-        sch.place("Device:C", "C5", "100nF", g(71), g(19.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c5 = sch.power("GND", g(71), g(23), SSO.SSO_0)
-        sch.wire(sch.pin("C5", "2"), g_c5)
+        # --- Precision +1.65 V Reference Divider (`y = 144..165`) ---
+        fb1 = sch.place("Device:FerriteBead", "FB1", "600R@100M", g(45.72), g(144.78), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c3 = sch.place("Device:C", "C3", "100nF", g(60.96), g(154.94), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        r1 = sch.place("Device:R", "R1", "10k_0.1%", g(81.28), g(139.70), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(5.2, -1.8), val_off=(5.2, 1.8))
+        r2 = sch.place("Device:R", "R2", "10k_0.1%", g(81.28), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(5.2, -1.8), val_off=(5.2, 1.8))
+        c4 = sch.place("Device:C_Polarized", "C4", "10uF", g(106.68), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(5.2, -1.8), val_off=(5.2, 1.8))
+        c5 = sch.place("Device:C", "C5", "100nF", g(127.00), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
 
-        sch.place("Device:R", "R2", "56.2k", g(77), g(19.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        sch.wire_mm(sch.pin("FB1", "2").x / 1e6, g(16), g(77), g(16))
-        sch.wire_mm(g(71), g(16), g(71), sch.pin("C5", "1").y / 1e6)
-        sch.junction_mm(g(71), g(16))
-        sch.wire_mm(g(77), g(16), g(77), sch.pin("R2", "1").y / 1e6)
+        stub_label(sch, fb1["1"], "+3V3", "L", 5.08)
+        sch.wire_ortho(fb1["2"], r1["1"], hv_first=True)
+        sch.wire_ortho(c3["1"], v2n(c3["1"].x, fb1["2"].y))
+        sch.junction(v2n(c3["1"].x, fb1["2"].y))
+        stub_gnd(sch, c3["2"], "D", 2.54)
 
-        # VCM_0V5 node at y = g(31)
-        sch.place("Device:R", "R3", "10.0k", g(77), g(36.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        g_r3 = sch.power("GND", g(77), g(40), SSO.SSO_0)
-        sch.wire(sch.pin("R3", "2"), g_r3)
+        sch.wire(r1["2"], r2["1"])
+        mid_y = round(0.5 * (r1["2"].y + r2["1"].y) / 1e6, 4)
+        sch.wire_mm(r1["2"].x / 1e6, mid_y, 137.16, mid_y)
+        sch.junction_mm(r1["2"].x / 1e6, mid_y)
+        sch.label_mm("VBIAS_1V65", 137.16, mid_y, angle_deg=0.0, size_mm=1.05)
+        for cp in (c4, c5):
+            sch.wire_mm(cp["1"].x / 1e6, cp["1"].y / 1e6, cp["1"].x / 1e6, mid_y)
+            sch.junction_mm(cp["1"].x / 1e6, mid_y)
+            stub_gnd(sch, cp["2"], "D", 2.54)
+        stub_gnd(sch, r2["2"], "D", 2.54)
 
-        sch.place("Device:C", "C6", "100nF", g(71), g(36.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c6 = sch.power("GND", g(71), g(40), SSO.SSO_0)
-        sch.wire(sch.pin("C6", "2"), g_c6)
+        # --- Right-Edge PLS Header `J3` <-> Standalone `Digilent PYNQ-Z1` (`U1`) ---
+        j3 = sch.place("PYNQSDR:Header_PLS_4_L", "J3", "PLS_1x04", g(185.42), g(86.36), footprint="PYNQSDR:PLS_1x04_V", ref_off=(0, -13.6), val_off=(0, -10.2))
+        u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_XADC", "U1", "Digilent_PYNQ-Z1", g(246.38), g(86.36), exclude_board=True, ref_off=(0, -11.5), val_off=(0, 11.5))
 
-        sch.place("Device:C", "C7", "10uF", g(65), g(36.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c7 = sch.power("GND", g(65), g(40), SSO.SSO_0)
-        sch.wire(sch.pin("C7", "2"), g_c7)
-
-        # R4 (10.0k) DC bias feed from VCM_0V5 to VAUX1_P
-        sch.place("Device:R", "R4", "10.0k", g(60), g(25.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-4.2, -1.2), val_off=(-4.2, 1.2))
-
-        # U1: PYNQ_Z1_XADC (pins at center (g(94), g(30)):
-        # 1=3V3_OUT (-17.78,-7.62)->(g(87),g(27)), 2=VAUX1_P->(g(87),g(29)), 3=VAUX9_P->(g(87),g(31)),
-        # 4=AGND->(g(87),g(33)), 5=AXI_DMA->(g(101),g(28)), 6=RJ45_ETH->(g(101),g(32)))
-        sch.place("PYNQSDR:PYNQ_Z1_XADC", "U1", "PYNQ-Z1_XADC", g(94), g(30), SSO.SSO_0, footprint="PYNQSDR:PYNQ_Z1_Module_6Pin", ref_off=(0, -14.8), val_off=(0, 14.8))
-
-        p3v3_u1 = sch.power("+3V3", g(83), g(27), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u1, sch.pin("U1", "1"), hv_first=False)
-
-        # VAUX1_P connection: C4.2 -> U1.2, with R4.2 Bias
-        sch.wire(sch.pin("C4", "2"), sch.pin("U1", "2"))
-        sch.wire_mm(g(60), sch.pin("R4", "2").y / 1e6, g(60), g(29))
-        sch.junction_mm(g(60), g(29))
-        sch.label_mm("VAUX1_P", g(81), g(29))
-
-        # VCM_0V5 bus at y = g(31) feeding U1.3 (VAUX9_P), R4.1, R2.2, R3.1, C6.1, C7.1
-        sch.wire_mm(g(65), g(31), sch.pin("U1", "3").x / 1e6, g(31))
-        sch.wire_mm(g(77), sch.pin("R2", "2").y / 1e6, g(77), sch.pin("R3", "1").y / 1e6)
-        sch.junction_mm(g(77), g(31))
-        sch.wire_mm(g(71), g(31), g(71), sch.pin("C6", "1").y / 1e6)
-        sch.junction_mm(g(71), g(31))
-        sch.wire_mm(g(65), g(31), g(65), sch.pin("C7", "1").y / 1e6)
-        sch.wire_chain_mm([(g(65), g(31)), (g(62), g(31)), (g(62), g(21)), (g(60), g(21)), (g(60), sch.pin("R4", "1").y / 1e6)])
-        sch.junction_mm(g(65), g(31))
-        sch.label_mm("VCM_0V5", g(79), g(31))
-
-        # U1.4 AGND + single PWR_FLAG on GND
-        g_u1 = sch.power("GND", g(83), g(36), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U1", "4"), g_u1, hv_first=True)
-        pf_g = sch.pwr_flag(g(83), g(35), SSO.SSO_0)
-        sch.wire_mm(g(83), g(35), g(83), g(36))
-        sch.junction_mm(g(83), g(35))
-
-        # U1.5 AXI_DMA internal indicator (nc)
-        sch.nc(sch.pin("U1", "5"))
-
-        # Right-edge RJ45 J2 (Cat6A GbE streaming) + R5 Bob-Smith 75R chassis termination
-        sch.place("PYNQSDR:RJ45_Shielded_Cat6A", "J2", "Cat6A_GbE", g(106), g(43), SSO.SSO_0, footprint="PYNQSDR:RJ45_Cat6A_Coupler_Perim", ref_off=(0, -9.8), val_off=(0, -12.0))
-        sch.wire_chain_mm([
-            (sch.pin("U1", "6").x / 1e6, sch.pin("U1", "6").y / 1e6),
-            (g(103), g(32)),
-            (g(103), g(38)),
-            (g(100), g(38)),
-            (g(100), g(42)),
-            (sch.pin("J2", "1").x / 1e6, sch.pin("J2", "1").y / 1e6),
-        ])
-        g_j2 = sch.power("GND", g(106), g(50), SSO.SSO_0)
-        sch.wire(sch.pin("J2", "3"), g_j2)
-
-        sch.place("Device:R", "R5", "75R", g(110), g(47.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-3.5, 0.0), val_off=(-3.5, 2.2))
-        sch.wire_ortho(sch.pin("J2", "2"), sch.pin("R5", "1"), hv_first=True)
-        g_r5 = sch.power("GND", g(110), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("R5", "2"), g_r5)
+        for pnum, net_name in (("1", "+3V3"), ("2", "VAUX1_I"), ("3", "VAUX9_Q")):
+            stub_label(sch, j3[pnum], net_name, "L", 5.08)
+            stub_label(sch, u1[pnum], net_name, "L", 5.08)
+        stub_gnd(sch, j3["4"], "L", 5.08, with_pwr_flag=True)
+        stub_gnd(sch, u1["4"], "L", 2.54)
 
         sch.finish()
 
-        # --- 2-Layer RF PCB Layout (`125 x 70 mm`) ---
+        # --- FR4 Perfboard Layout (`SKV230`: `24 x 18` holes) ---
         brd.sync_from_schematic()
-        rf = RfPcbHelper(brd, x1, y1, x2, y2, x_part=96.0)
+        pf = PerfboardPcbHelper(brd, board_code)
 
-        # Left-edge SMA (angle=0 -> gold barrel faces -X outward!)
-        brd.place_fp("J1", 40.0, 75.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
-        brd.place_fp("R1", 48.0, 81.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("D1", 53.5, 68.5, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("D2", 53.5, 81.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("J1", 1, 5, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J2", 1, 14, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J3", 24, 8, ref_dx=-2.6, ref_dy=-2.6)
 
-        # Compact 5th-order LPF along y = 75.0
-        brd.place_fp("C1", 58.5, 81.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L1", 65.0, 75.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C2", 71.5, 81.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L2", 78.0, 75.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C3", 84.5, 81.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("C4", 89.5, 75.0, angle_deg=0.0, ref_dx=0.0, ref_dy=3.2)
+        pf.place_grid("D1", 4, 3, ref_dx=-2.0, ref_dy=8.8)
+        pf.place_grid("D2", 6, 3, ref_dx=2.2, ref_dy=-2.2)
+        pf.place_grid("L1", 8, 5, ref_dx=3.8, ref_dy=-2.4)
+        pf.place_grid("C1", 13, 5, ref_dx=2.5, ref_dy=-3.2, body_span=(0, -1, 2, 1))
+        pf.place_grid("R3", 16, 4, ref_dx=0.0, ref_dy=-2.2)
+        pf.place_grid("R5", 17, 5, ref_dx=3.8, ref_dy=-2.2)
+        pf.place_grid("C6", 21, 5, ref_dx=2.2, ref_dy=2.5)
 
-        # Ferrite + 0.5V Common-Mode Bias Divider
-        brd.place_fp("FB1", 86.0, 52.0, angle_deg=180.0, ref_dx=0.0, ref_dy=-5.2)
-        brd.place_fp("C5", 79.5, 55.5, angle_deg=-90.0, ref_dx=-3.6, ref_dy=0.0)
-        brd.place_fp("R2", 85.0, 58.0, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("R3", 85.0, 65.0, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("C6", 79.0, 65.0, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("C7", 72.0, 65.0, angle_deg=-90.0, ref_dx=-4.2, ref_dy=0.0)
-        brd.place_fp("R4", 92.2, 68.5, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
+        pf.place_grid("D3", 4, 13, ref_dx=-2.0, ref_dy=8.8)
+        pf.place_grid("D4", 6, 13, ref_dx=2.2, ref_dy=-2.2)
+        pf.place_grid("L2", 8, 14, ref_dx=3.8, ref_dy=-2.4)
+        pf.place_grid("C2", 13, 14, ref_dx=2.5, ref_dy=3.4, body_span=(0, -1, 2, 1))
+        pf.place_grid("R4", 16, 11, ref_dx=2.2, ref_dy=3.8)
+        pf.place_grid("R6", 17, 14, ref_dx=3.8, ref_dy=-2.2)
+        pf.place_grid("C7", 21, 14, ref_dx=2.2, ref_dy=2.5)
 
-        # Digital / FPGA & Right-Edge RJ45 (angle=-90 -> Cat6A port faces +X outward!)
-        brd.place_fp("U1", 121.0, 75.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-        brd.place_fp("J2", 159.0, 82.62, angle_deg=-90.0, ref_dx=-3.0, ref_dy=-11.2)
-        brd.place_fp("R5", 150.5, 92.0, angle_deg=-90.0, ref_dx=-3.6, ref_dy=0.0)
+        pf.place_grid("FB1", 18, 9, ref_dx=2.5, ref_dy=-2.3)
+        pf.place_grid("C3", 20, 10, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("R1", 14, 7, ref_dx=-2.3, ref_dy=3.8)
+        pf.place_grid("R2", 14, 12, ref_dx=-2.3, ref_dy=3.8)
+        pf.place_grid("C4", 11, 9, ref_dx=0.0, ref_dy=-3.4, body_span=(-1, -1, 1, 3))
+        pf.place_grid("C5", 8, 9, ref_dx=-2.3, ref_dy=2.5)
 
-        brd.commit_placements()
-
-        # 50-ohm RF / Anti-Aliasing Chain (0.85 mm F.Cu)
-        rf.rf_pads("J1", "1", "L1", "1")
-        rf.route_pads("R1", "1", "J1", "1", width_mm=0.55, mid_pts=[(48.0, 75.0)])
-        rf.route_pads("D1", "2", "J1", "1", width_mm=0.50, mid_pts=[(53.5, 75.0)])
-        rf.route_pads("D2", "1", "J1", "1", width_mm=0.50, mid_pts=[(53.5, 75.0)])
-        rf.route_pads("C1", "1", "L1", "1", width_mm=0.55, mid_pts=[(58.5, 75.0)])
-
-        rf.rf_pads("L1", "2", "L2", "1")
-        rf.route_pads("C2", "1", "L1", "2", width_mm=0.55, mid_pts=[(71.5, 75.0)])
-
-        rf.rf_pads("L2", "2", "C4", "1")
-        rf.route_pads("C3", "1", "L2", "2", width_mm=0.55, mid_pts=[(84.5, 75.0)])
-
-        # VAUX1_P: C4.2 -> R4.2 -> U1.2
-        rf.route_pads("C4", "2", "U1", "2", width_mm=0.55, hv_first=True)
-        rf.route_pads("R4", "2", "C4", "2", width_mm=0.45, hv_first=False)
-
-        # +3V3 rail: U1.1 -> FB1.1 -> D1.1
-        rf.route_pads("U1", "1", "FB1", "1", width_mm=0.60, mid_pts=[(99.0, 63.57), (99.0, 52.0)])
-        rf.route_pads("FB1", "1", "D1", "1", width_mm=0.55, mid_pts=[(87.3, 49.0), (53.5, 49.0)])
-
-        # V3V3_FILT: FB1.2 -> C5.1 & R2.1
-        rf.route_pads("FB1", "2", "R2", "1", width_mm=0.50, hv_first=False)
-        rf.route_pads("FB1", "2", "C5", "1", width_mm=0.50, hv_first=True)
-
-        # VCM_0V5: R2.2 -> R3.1 -> C6.1 -> C7.1, and -> R4.1 -> U1.3 (VAUX9_P)
-        rf.route_pads("R2", "2", "R3", "1", width_mm=0.50)
-        rf.route_pads("R2", "2", "C6", "1", width_mm=0.50, mid_pts=[(85.0, 61.2), (79.0, 61.2)])
-        rf.route_pads("C6", "1", "C7", "1", width_mm=0.50, mid_pts=[(79.0, 61.2), (72.0, 61.2)])
-        rf.route_pads("R2", "2", "R4", "1", width_mm=0.45, mid_pts=[(85.0, 61.2), (92.2, 61.2)])
-        rf.sig_via_route("R4", "1", via1=(97.0, 67.45), via2=(97.0, 78.81), r2="U1", p2="3", width_mm=0.45)
-
-        # GbE link: U1.6 -> J2.1 (route above J2.3 shield pad at y=82.62), J2.2 -> R5.1
-        rf.route_pads("U1", "6", "J2", "1", width_mm=0.60, mid_pts=[(145.0, 82.62), (145.0, 78.81)])
-        rf.route_pads("J2", "2", "R5", "1", width_mm=0.50, hv_first=False)
-
-        # Stitch every SMD GND pad directly to solid B.Cu ground plane
-        rf.stitch_sma_gnd("J1")
-        for ref in ("R1", "D2", "C1", "C2", "C3", "C5", "R3", "C6", "C7", "R5"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.85)
-
-        rf.draw_board_frame_and_partition(
-            "PYNQ-Z1 SDR P1-XADC | 400 kHz LPF + 0.5V BIAS + CAT6A GbE (125x70 mm)",
-            left_label="ANALOG / VLF-IF LPF & BIAS",
-            right_label="DIGITAL / ZYNQ-7020 XADC & GbE",
+        pf.commit_and_index()
+        pf.route_all_nets(
+            priority_rf_nets=["VAUX1_I", "VAUX9_Q"],
+            power_nets=["+3V3", "VBIAS_1V65"],
         )
-        n_gnd_vias = rf.finish_with_gnd_pour_and_stitching()
+        n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 
-    verify_board_strict(sp, pp)
+        pure_pcb = pp.read_bytes()
+        brd.place_mechanical(bench_fp, "H99", ox, oy)
+        brd.board.save()
+        render_bench_3d_png(pp, IMG_DIR / "pynq-sdr-p1-xadc-3d.png", rotate="-34,0,22", zoom=0.25, pivot_cm="4.3,0,0")
+
+    pp.write_bytes(pure_pcb)
+    verify_board_strict(sp, pp, fr4_origin=(ox, oy))
     export_outputs_local(
         sch_path=sp,
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p1-xadc-schematic.png",
         board_png_specs=[(IMG_DIR / "pynq-sdr-p1-xadc-wiring.png", None)],
-        render_3d_specs=[{"out_png": IMG_DIR / "pynq-sdr-p1-xadc-3d.png", "rotate": "-32,0,24", "zoom": 1.0}],
     )
-    return {"name": stem, "size_mm": (125, 70), "gnd_vias": n_gnd_vias}
+    return {"name": stem, "board": board_code, "size_mm": (70, 50), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
 
-# ---------------------------------------------------------------------------
-# 2. `p1-ad9226` — 0.1-30 MHz Direct-Sampling HF SDR (7-Pole LPF + AD9226 + LT3042 + Si5351A)
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 2. `p1-ad9226` — 0.1-30 MHz Direct-Sampling HF SDR on `SKV232` (`70x90 mm`)
+# ===========================================================================
 
 
-def build_p1_ad9226() -> Dict[str, object]:
-    proj_dir = THIS_DIR / "p1-ad9226"
+def build_p1_ad9226() -> Dict:
     stem = "p1-ad9226"
     docs_base = "pynq-sdr-p1-ad9226"
-    x1, y1, x2, y2 = 30.0, 35.0, 185.0, 125.0  # 155 x 90 mm
+    board_code = "SKV232"
+    spec = plib.PERF_SPECS[board_code]
+    ox, oy = spec["origin"]
 
-    with open_project_pair(
-        proj_dir=proj_dir,
-        stem=stem,
-        custom_sym_libs=CUSTOM_SYMS,
-        custom_fp_libs=CUSTOM_FPS,
-        title="PYNQ-Z1 SDR Part 1 (Stage 2) — 0.1-30 MHz Direct-Sampling HF Receiver (AD9226 65 MSPS)",
-        comment1="7-Pole 30 MHz Chebyshev LPF + FT37-43 Balun + LT3042 LDO + Si5351A + High-Speed PMOD",
-    ) as (kicad, sch, brd, sp, pp):
-        # --- Schematic ---
-        sch.section_box(g(6), g(9), g(56), g(33), "HF RF INPUT, LIMITER, 7-POLE 30 MHz LPF & BALUN")
-        sch.section_box(g(6), g(36), g(56), g(65), "LT3042 ULTRA-LOW-NOISE +5VA ANALOG LDO")
-        sch.section_box(g(58), g(9), g(84), g(65), "AD9226 65 MSPS & Si5351A CLOCK")
-        sch.section_box(g(86), g(9), g(111), g(65), "PYNQ-Z1 HIGH-SPEED PMODs")
+    def hole(c: int, r: int) -> Tuple[float, float]:
+        return (round(ox + (c - 1) * plib.PITCH, 4), round(oy + (r - 1) * plib.PITCH, 4))
 
-        # RF Input: AE1 + J1 + D1/D2 back-to-back Schottky limiter
-        sch.place("Device:Antenna", "AE1", "HF_ANT", g(8), g(17), SSO.SSO_0, exclude_board=True, ref_off=(-2.8, -2.0), val_off=(-2.8, -4.5))
-        sch.place("PYNQSDR:SMA_50R", "J1", "HF_RFIN", g(12), g(20), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.2))
-        sch.wire_ortho(sch.pin("AE1", "1"), sch.pin("J1", "1"), hv_first=False)
-        g_j1 = sch.power("GND", g(15), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J1", "2"), g_j1)
+    bench_fp = plib.make_bench_3d_fp(
+        "p1_ad9226",
+        board_code,
+        [
+            (hole(31, 9), "j4_pwr", 1, W_RED, 16.0),
+            (hole(31, 10), "pmod_jb", 1, W_BLU, 18.0),
+            (hole(31, 11), "pmod_ja", 1, W_CYN, 19.5),
+            (hole(31, 12), "pmod_ja", 2, W_ORG, 17.5),
+            (hole(31, 13), "pmod_ja", 3, W_YEL, 16.5),
+            (hole(31, 14), "pmod_ja", 4, W_GRN, 15.5),
+            (hole(31, 15), "ck_high", 1, W_PUR, 18.0),
+            (hole(31, 16), "ck_high", 2, W_PUR, 16.5),
+            (hole(31, 17), "pmod_jb", 3, W_BLK, 14.0),
+        ],
+    )
 
-        sch.place("Device:D_Schottky", "D1", "1N5711", g(18), g(22.5), SSO.SSO_90, footprint="PYNQSDR:D_SOD323_RF", ref_off=(-5.0, -1.2), val_off=(-5.2, 1.2), ref_align="C", val_align="C")
-        sch.place("Device:D_Schottky", "D2", "1N5711", g(22), g(22.5), SSO.SSO_270, footprint="PYNQSDR:D_SOD323_RF", ref_off=(-5.0, -1.2), val_off=(-5.0, 1.2), ref_align="C", val_align="C")
-        g_d1 = sch.power("GND", g(18), g(26), SSO.SSO_0)
-        g_d2 = sch.power("GND", g(22), g(26), SSO.SSO_0)
-        sch.wire(sch.pin("D1", "1"), g_d1)
-        sch.wire(sch.pin("D2", "2"), g_d2)
+    proj_dir = THIS_DIR / "p1-ad9226"
+    with open_project_pair(proj_dir, stem, CUSTOM_SYMS, CUSTOM_FPS, min_clearance_mm=0.20, min_track_width_mm=0.20) as (
+        _kicad,
+        sch,
+        brd,
+        sp,
+        pp,
+    ):
+        sch.section_box(10, 18, 228, 178, "Макетна плата FR4 SKV232 (70x90 мм, 31x26): ФНЧ 30 МГц, балун FT37-43, AD9226, LT3042 (NPN476) та Si5351A")
+        sch.section_box(231, 34, 289, 142, "Штатна плата Digilent PYNQ-Z1")
 
-        # 7th-Order 30 MHz Chebyshev LPF: C1(100pF) - L1(390nH) - C2(220pF) - L2(470nH) - C3(220pF) - L3(390nH) - C4(100pF)
-        for ref, val, ix in (("C1", "100pF", 26), ("C2", "220pF", 33), ("C3", "220pF", 40), ("C4", "100pF", 47)):
-            roff = (-2.6, -1.2) if ref == "C4" else (2.6, -1.2)
-            voff = (-2.6, 1.2) if ref == "C4" else (2.6, 1.2)
-            aln = "R" if ref == "C4" else "L"
-            sch.place("Device:C", ref, val, g(ix), g(22.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=roff, val_off=voff, ref_align=aln, val_align=aln)
-            gp = sch.power("GND", g(ix), g(26), SSO.SSO_0)
-            sch.wire(sch.pin(ref, "2"), gp)
+        # --- RF Input + 7th-Order 30 MHz Chebyshev LPF + FT37-43 Balun + AD9226 (`y = 53.34`) ---
+        j1 = sch.place("PYNQSDR:SMA_50R", "J1", "RF_ANT_50R", g(17.78), g(55.88), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j1["2"], "R", 2.54)
 
-        for ref, val, ix in (("L1", "390nH", 29.5), ("L2", "470nH", 36.5), ("L3", "390nH", 43.5)):
-            sch.place("Device:L", ref, val, g(ix), g(19), SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_SMD", ref_off=(0, -3.4), val_off=(0, 3.4))
+        d1 = sch.place("Device:D_Schottky", "D1", "1N5711", g(33.02), g(63.50), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span2V", ref_off=(2.8, -1.8), val_off=(2.8, 1.8))
+        d2 = sch.place("Device:D_Schottky", "D2", "1N5711", g(45.72), g(63.50), ori=SSO.SSO_90, footprint="PYNQSDR:D_DO35_Span2V", ref_off=(2.8, -1.8), val_off=(2.8, 1.8))
 
-        # Balun T1 (FT37-43 1:1) + 50R Secondary Termination R1 (49.9R)
-        sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(52), g(20), SSO.SSO_0, footprint="PYNQSDR:Balun_FT37_43_SMD", ref_off=(0, -7.2), val_off=(0, 7.2))
-        g_t1p = sch.power("GND", g(48), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "2"), g_t1p)
-        g_t1s = sch.power("GND", g(56), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "3"), g_t1s)
+        c1 = sch.place("Device:C", "C1", "100pF_C0G", g(58.42), g(66.04), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.2, -1.8), val_off=(3.2, 1.8))
+        l1 = sch.place("Device:L", "L1", "360nH_T37-6", g(71.12), g(53.34), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c2 = sch.place("Device:C", "C2", "180pF_C0G", g(83.82), g(66.04), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.2, -1.8), val_off=(3.2, 1.8))
+        l2 = sch.place("Device:L", "L2", "430nH_T37-6", g(96.52), g(53.34), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c3 = sch.place("Device:C", "C3", "180pF_C0G", g(109.22), g(66.04), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.2, -1.8), val_off=(3.2, 1.8))
+        l3 = sch.place("Device:L", "L3", "360nH_T37-6", g(121.92), g(53.34), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c4 = sch.place("Device:C", "C4", "100pF_C0G", g(134.62), g(66.04), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.2, -1.8), val_off=(3.2, 1.8))
 
-        # Wire RF line y = g(19)
-        y_rf = g(19)
-        sch.wire_mm(sch.pin("J1", "1").x / 1e6, y_rf, sch.pin("L1", "1").x / 1e6, y_rf)
-        for ix, p_top in ((18, sch.pin("D1", "2")), (22, sch.pin("D2", "1")), (26, sch.pin("C1", "1"))):
-            sch.wire_mm(g(ix), y_rf, g(ix), p_top.y / 1e6)
-            sch.junction_mm(g(ix), y_rf)
-        sch.wire(sch.pin("L1", "2"), sch.pin("L2", "1"))
-        sch.wire_mm(g(33), y_rf, g(33), sch.pin("C2", "1").y / 1e6)
-        sch.junction_mm(g(33), y_rf)
-        sch.wire(sch.pin("L2", "2"), sch.pin("L3", "1"))
-        sch.wire_mm(g(40), y_rf, g(40), sch.pin("C3", "1").y / 1e6)
-        sch.junction_mm(g(40), y_rf)
-        sch.wire(sch.pin("L3", "2"), sch.pin("T1", "1"))
-        sch.wire_mm(g(47), y_rf, g(47), sch.pin("C4", "1").y / 1e6)
-        sch.junction_mm(g(47), y_rf)
+        t1 = sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(160.02), g(55.88), footprint="PYNQSDR:Balun_FT37_43_4Pin", ref_off=(0, -8.2), val_off=(0, 8.2))
+        u2 = sch.place("PYNQSDR:AD9226_Module", "U2", "AD9226_65MSPS", g(198.12), g(58.42), footprint="PYNQSDR:Module_AD9226_9Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
 
-        # U2: AD9226_65MSPS at (g(71), g(22)) -> pin 3 RFIN_50R is at (g(65), g(21))
-        sch.place("PYNQSDR:AD9226_65MSPS", "U2", "AD9226_65MSPS", g(71), g(22), SSO.SSO_0, footprint="PYNQSDR:AD9226_Module_9Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.place("Device:R", "R1", "49.9R", g(61), g(23.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_r1 = sch.power("GND", g(61), g(27), SSO.SSO_0)
-        sch.wire(sch.pin("R1", "2"), g_r1)
-        sch.wire_chain_mm([
-            (sch.pin("T1", "4").x / 1e6, sch.pin("T1", "4").y / 1e6),
-            (g(61), g(19)),
-            (g(61), g(21)),
-            (sch.pin("U2", "3").x / 1e6, sch.pin("U2", "3").y / 1e6),
-        ])
-        sch.wire_mm(g(61), g(21), g(61), sch.pin("R1", "1").y / 1e6)
-        sch.junction_mm(g(61), g(21))
+        sch.wire_ortho(j1["1"], l1["1"])
+        # Anti-parallel 1N5711 input limiter (`D1`: K=RF_IN, A=GND; `D2`: A=RF_IN, K=GND)
+        sch.wire_ortho(d1["1"], v2n(d1["1"].x, l1["1"].y))
+        sch.junction(v2n(d1["1"].x, l1["1"].y))
+        stub_gnd(sch, d1["2"], "D", 2.54)
+        sch.wire_ortho(d2["2"], v2n(d2["2"].x, l1["1"].y))
+        sch.junction(v2n(d2["2"].x, l1["1"].y))
+        stub_gnd(sch, d2["1"], "D", 2.54)
 
-        # Power supply section: J2 (2-pin 5V aux header) + FB1 + U4 (LT3042_LDO) -> +5VA
-        sch.place("Connector_Generic:Conn_01x02", "J2", "5V_AUX", g(14), g(46), SSO.SSO_0, footprint="PYNQSDR:Power_Header_1x02_Perim", ref_off=(0, -4.5), val_off=(0, 5.5))
-        p5v_j2 = sch.power("+5V", g(10), g(43), SSO.SSO_0)
-        sch.wire_ortho(p5v_j2, sch.pin("J2", "1"), hv_first=False)
-        g_j2 = sch.power("GND", g(10), g(50), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J2", "2"), g_j2, hv_first=True)
+        sch.wire_ortho(c1["1"], v2n(c1["1"].x, l1["1"].y))
+        sch.junction(v2n(c1["1"].x, l1["1"].y))
+        stub_gnd(sch, c1["2"], "D", 2.54)
 
-        p5v_in = sch.power("+5V", g(19), g(41), SSO.SSO_0)
-        sch.place("Device:C", "C5", "10uF", g(19), g(46.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c5 = sch.power("GND", g(19), g(50), SSO.SSO_0)
-        sch.wire(sch.pin("C5", "2"), g_c5)
-        sch.place("Device:L_Ferrite", "FB1", "600R@100M", g(23.5), g(43), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire_mm(g(19), g(41), g(19), sch.pin("C5", "1").y / 1e6)
-        sch.wire_mm(g(19), g(43), sch.pin("FB1", "1").x / 1e6, g(43))
-        sch.junction_mm(g(19), g(43))
+        sch.wire(l1["2"], l2["1"])
+        sch.wire_ortho(c2["1"], v2n(c2["1"].x, l1["2"].y))
+        sch.junction(v2n(c2["1"].x, l1["2"].y))
+        stub_gnd(sch, c2["2"], "D", 2.54)
 
-        # U4 LT3042_LDO at (g(36), g(45)): 1=IN(g(32),g(43)), 2=EN(g(32),g(45)), 3=SET(g(32),g(47)), 4=OUT(g(40),g(43)), 5=GND(g(40),g(47))
-        sch.place("PYNQSDR:LT3042_LDO", "U4", "LT3042", g(36), g(45), SSO.SSO_0, footprint="PYNQSDR:MSOP10_LT3042", ref_off=(0, -9.8), val_off=(0, 9.8))
-        sch.place("Device:C", "C6", "100nF", g(28), g(48.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-3.8, -1.2), val_off=(-3.8, 1.2))
-        g_c6 = sch.power("GND", g(28), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("C6", "2"), g_c6)
+        sch.wire(l2["2"], l3["1"])
+        sch.wire_ortho(c3["1"], v2n(c3["1"].x, l2["2"].y))
+        sch.junction(v2n(c3["1"].x, l2["2"].y))
+        stub_gnd(sch, c3["2"], "D", 2.54)
 
-        sch.wire(sch.pin("FB1", "2"), sch.pin("U4", "1"))
-        sch.wire_mm(g(28), g(43), g(28), sch.pin("C6", "1").y / 1e6)
-        sch.junction_mm(g(28), g(43))
-        sch.wire_chain_mm([(g(30), g(43)), (g(30), g(45)), (sch.pin("U4", "2").x / 1e6, g(45))])
-        sch.junction_mm(g(30), g(43))
-        pf_vin = sch.pwr_flag(g(30), g(41), SSO.SSO_0)
-        sch.wire_mm(g(30), g(41), g(30), g(43))
+        sch.wire_ortho(l3["2"], t1["1"])
+        sch.wire_ortho(c4["1"], v2n(c4["1"].x, l3["2"].y))
+        sch.junction(v2n(c4["1"].x, l3["2"].y))
+        stub_gnd(sch, c4["2"], "D", 2.54)
 
-        # R2 = 49.9k SET resistor to GND -> 100uA * 49.9k = 4.99V ultra-clean +5VA!
-        sch.place("Device:R", "R2", "49.9k", g(32), g(51.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.8, -1.2), val_off=(2.8, 1.2))
-        sch.wire(sch.pin("U4", "3"), sch.pin("R2", "1"))
-        g_r2 = sch.power("GND", g(32), g(55), SSO.SSO_0)
-        sch.wire(sch.pin("R2", "2"), g_r2)
+        stub_gnd(sch, t1["2"], "D", 2.54)
+        stub_gnd(sch, t1["3"], "D", 2.54)
+        sch.wire_ortho(t1["4"], u2["3"])
 
-        g_u4 = sch.power("GND", g(42), g(52), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U4", "5"), g_u4)
+        stub_label(sch, u2["1"], "+5V_ANA", "L", 3.81)
+        stub_label(sch, u2["2"], "+3V3", "L", 3.81)
+        stub_label(sch, u2["4"], "ADC_CLK", "L", 3.81)
+        stub_gnd(sch, u2["5"], "D", 2.54)
+        stub_label(sch, u2["6"], "JB_D7_0", "R", 3.81)
+        stub_label(sch, u2["7"], "JA_D11_8", "R", 3.81)
+        stub_label(sch, u2["8"], "JA7_OTR", "R", 3.81)
+        stub_gnd(sch, u2["9"], "R", 2.54)
 
-        p5va_out = sch.power("+5VA", g(52), g(41), SSO.SSO_0)
-        sch.place("Device:C", "C7", "10uF", g(46), g(48.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c7 = sch.power("GND", g(46), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("C7", "2"), g_c7)
-        sch.place("Device:C", "C8", "100nF", g(52), g(48.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.6, -1.2), val_off=(2.6, 1.2))
-        g_c8 = sch.power("GND", g(52), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("C8", "2"), g_c8)
-        sch.wire_mm(sch.pin("U4", "4").x / 1e6, g(43), g(52), g(43))
-        sch.wire_mm(g(46), g(43), g(46), sch.pin("C7", "1").y / 1e6)
-        sch.junction_mm(g(46), g(43))
-        sch.wire_mm(g(52), g(41), g(52), sch.pin("C8", "1").y / 1e6)
-        sch.junction_mm(g(52), g(43))
+        # --- Ultra-Low-Noise +5.0 V Analog LDO (`LT3042` on `NPN476`, `y = 127.0`) ---
+        j2 = sch.place("PYNQSDR:Term_KF301_2P", "J2", "+5V_EXT", g(22.86), g(124.46), footprint="PYNQSDR:KF301_2Pin_V", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j2["2"], "D", 2.54)
+        fb1 = sch.place("Device:FerriteBead", "FB1", "600R@100M", g(44.45), g(121.92), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        c5 = sch.place("Device:C_Polarized", "C5", "10uF", g(57.15), g(134.62), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(-4.8, -1.8), val_off=(-4.8, 1.8))
+        u4 = sch.place("PYNQSDR:LT3042_NPN476", "U4", "LT3042_NPN476", g(81.28), g(127.00), footprint="PYNQSDR:Adapter_NPN476_LT3042", ref_off=(0, -10.5), val_off=(0, 10.5))
+        r1 = sch.place("Device:R", "R1", "49.9k_0.1%", g(68.58), g(152.40), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(-4.4, -1.8), val_off=(-4.4, 1.8))
+        c6 = sch.place("Device:C", "C6", "470nF_X7R", g(83.82), g(152.40), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
+        c7 = sch.place("Device:C_Polarized", "C7", "10uF", g(100.33), g(132.08), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(4.5, -1.8), val_off=(4.5, 1.8))
+        c8 = sch.place("Device:C", "C8", "100nF", g(113.03), g(132.08), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.5, -1.8), val_off=(4.5, 1.8))
+        c9 = sch.place("Device:C", "C9", "100nF", g(119.38), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
 
-        # U2 AD9226 power & ground decoupling
-        p5va_u2 = sch.power("+5VA", g(62), g(14), SSO.SSO_0)
-        sch.wire_ortho(p5va_u2, sch.pin("U2", "1"), hv_first=False)
-        p3v3_u2 = sch.power("+3V3", g(63), g(18), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u2, sch.pin("U2", "2"), hv_first=False)
-        sch.place("Device:C", "C9", "100nF", g(60), g(31.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.4, -1.0), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-        p3v3_c9 = sch.power("+3V3", g(60), g(28), SSO.SSO_0)
-        g_c9 = sch.power("GND", g(60), g(35), SSO.SSO_0)
-        sch.wire(p3v3_c9, sch.pin("C9", "1"))
-        sch.wire(sch.pin("C9", "2"), g_c9)
+        sch.wire_ortho(j2["1"], fb1["1"])
+        sch.wire_ortho(fb1["2"], u4["1"])
+        sch.wire_ortho(u4["2"], v2n(u4["1"].x - 2540000, u4["1"].y))
+        sch.junction(v2n(u4["1"].x - 2540000, u4["1"].y))
+        sch.wire_ortho(c5["1"], v2n(c5["1"].x, fb1["2"].y))
+        sch.junction(v2n(c5["1"].x, fb1["2"].y))
+        stub_gnd(sch, c5["2"], "D", 2.54)
+        # PWR_FLAG on filtered input feeding `LT3042.IN` (`power_in`)
+        p_f5 = sch.pwr_flag(fb1["2"].x / 1e6, fb1["2"].y / 1e6 - 5.08)
+        sch.wire(p_f5, fb1["2"])
+        sch.junction(fb1["2"])
 
-        g_u2a = sch.power("GND", g(64), g(30), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U2", "5"), g_u2a)
-        g_u2d = sch.power("GND", g(78), g(30), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U2", "9"), g_u2d)
+        y_set = r1["1"].y - 5080000
+        sch.wire(u4["3"], v2n(u4["3"].x, y_set))
+        sch.wire(v2n(r1["1"].x, y_set), v2n(c6["1"].x, y_set))
+        sch.junction(v2n(u4["3"].x, y_set))
+        sch.wire(r1["1"], v2n(r1["1"].x, y_set))
+        sch.wire(c6["1"], v2n(c6["1"].x, y_set))
+        stub_gnd(sch, r1["2"], "D", 2.54)
+        stub_gnd(sch, c6["2"], "D", 2.54)
 
-        # U3: Si5351A_CLK at (g(74), g(51)):
-        # 1=VDD_3V3(g(69),g(48)), 2=SCL(g(69),g(50)), 3=SDA(g(69),g(52)), 4=GND(g(69),g(54)), 5=CLK0_65M(g(79),g(50))
-        sch.place("PYNQSDR:Si5351A_CLK", "U3", "Si5351A_65MHz", g(74), g(51), SSO.SSO_0, footprint="PYNQSDR:Si5351A_Module_5Pin", ref_off=(0, -12.2), val_off=(0, 12.2))
-        p3v3_u3 = sch.power("+3V3", g(60), g(44), SSO.SSO_0)
-        sch.place("Device:C", "C10", "100nF", g(60), g(49.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.4, -1.0), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-        g_c10 = sch.power("GND", g(60), g(53), SSO.SSO_0)
-        sch.wire(sch.pin("C10", "2"), g_c10)
-        sch.wire_mm(g(60), g(44), g(60), sch.pin("C10", "1").y / 1e6)
-        sch.wire_mm(g(60), g(48), sch.pin("U3", "1").x / 1e6, g(48))
-        sch.junction_mm(g(60), g(48))
+        sch.wire_mm(u4["4"].x / 1e6, u4["4"].y / 1e6, 115.57, u4["4"].y / 1e6)
+        sch.label_mm("+5V_ANA", 115.57, u4["4"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        for cp in (c7, c8):
+            sch.wire_ortho(cp["1"], v2n(cp["1"].x, u4["4"].y))
+            sch.junction(v2n(cp["1"].x, u4["4"].y))
+            stub_gnd(sch, cp["2"], "D", 2.54)
+        stub_gnd(sch, u4["5"], "R", 2.54)
 
-        g_u3 = sch.power("GND", g(67), g(58), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U3", "4"), g_u3)
+        stub_label(sch, c9["1"], "+3V3", "L", 5.08)
+        stub_gnd(sch, c9["2"], "D", 2.54)
 
-        # I2C 4.7k pull-ups R3 (SCL) & R4 (SDA)
-        p3v3_i2c = sch.power("+3V3", g(63), g(39), SSO.SSO_0)
-        sch.place("Device:R", "R3", "4.7k", g(63), g(43.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-2.2, -1.0), val_off=(-2.2, 1.2), ref_align="R", val_align="R")
-        sch.place("Device:R", "R4", "4.7k", g(65), g(43.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.6, -1.0), val_off=(2.6, 1.2))
-        sch.wire_mm(g(63), g(39), g(63), sch.pin("R3", "1").y / 1e6)
-        sch.wire_ortho(p3v3_i2c, sch.pin("R4", "1"), hv_first=True)
-        sch.junction_mm(g(63), g(39))
-        sch.wire_chain_mm([(g(63), sch.pin("R3", "2").y / 1e6), (g(63), g(50)), (sch.pin("U3", "2").x / 1e6, g(50))])
-        sch.label_mm("CK_SCL", g(65.5), g(50), size_mm=1.05)
-        sch.wire_chain_mm([(g(65), sch.pin("R4", "2").y / 1e6), (g(65), g(52)), (sch.pin("U3", "3").x / 1e6, g(52))])
-        sch.label_mm("CK_SDA", g(65.5), g(52), size_mm=1.05)
+        # --- Si5351A Clock Synthesizer + ODDR Clock Return (`y = 127..157`) ---
+        u3 = sch.place("PYNQSDR:Si5351A_Breakout", "U3", "Si5351A_211001", g(158.75), g(127.00), footprint="PYNQSDR:Module_Si5351A_5Pin", ref_off=(0, -13.0), val_off=(0, 13.0))
+        c10 = sch.place("Device:C", "C10", "100nF", g(142.24), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        r2 = sch.place("Device:R", "R2", "33R", g(181.61), g(124.46), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.2), val_off=(0, 4.2))
+        r3 = sch.place("Device:R", "R3", "33R", g(181.61), g(149.86), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.2), val_off=(0, 4.2))
 
-        # U1: PYNQ_Z1_PMOD_HS at (g(97), g(24)):
-        # 1=5V0_SYS(g(90),g(18)), 2=3V3_IO(g(90),g(20)), 3=JB_D7_0(g(90),g(22)), 4=JA_D11_8(g(90),g(24)),
-        # 5=JA7_OTR(g(90),g(26)), 6=JA6_ODDR(g(90),g(28)), 7=JA4_MRCC(g(90),g(30)),
-        # 8=CK_SCL(g(104),g(21)), 9=CK_SDA(g(104),g(23)), 10=GND(g(104),g(30))
-        sch.place("PYNQSDR:PYNQ_Z1_PMOD_HS", "U1", "PYNQ-Z1_HS_PMOD", g(97), g(24), SSO.SSO_0, footprint="PYNQSDR:PYNQ_Z1_Module_10Pin", ref_off=(0, -19.8), val_off=(0, 19.8))
-        p5v_u1 = sch.power("+5V", g(88), g(15), SSO.SSO_0)
-        sch.wire_ortho(p5v_u1, sch.pin("U1", "1"), hv_first=False)
-        p3v3_u1 = sch.power("+3V3", g(86), g(17), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u1, sch.pin("U1", "2"), hv_first=False)
+        stub_label(sch, u3["1"], "+3V3", "L", 5.08)
+        stub_label(sch, u3["2"], "CK_SCL", "L", 5.08)
+        stub_label(sch, u3["3"], "CK_SDA", "L", 5.08)
+        stub_gnd(sch, u3["4"], "L", 2.54)
+        sch.wire_ortho(u3["5"], r2["1"])
+        stub_label(sch, r2["2"], "JA4_MRCC", "R", 5.08)
 
-        # Parallel 12-bit bus + OTR: U2.6->U1.3, U2.7->U1.4, U2.8->U1.5
-        sch.wire_chain_mm([(sch.pin("U2", "6").x / 1e6, g(18)), (g(83), g(18)), (g(83), g(22)), (sch.pin("U1", "3").x / 1e6, g(22))])
-        sch.wire_chain_mm([(sch.pin("U2", "7").x / 1e6, g(20)), (g(82), g(20)), (g(82), g(24)), (sch.pin("U1", "4").x / 1e6, g(24))])
-        sch.wire_chain_mm([(sch.pin("U2", "8").x / 1e6, g(23)), (g(81), g(23)), (g(81), g(26)), (sch.pin("U1", "5").x / 1e6, g(26))])
+        stub_label(sch, c10["1"], "+3V3", "L", 5.08)
+        stub_gnd(sch, c10["2"], "D", 2.54)
 
-        # 65 MHz Clock tree: U3.5 (CLK0_65M) -> ADC_CLK_65M -> U2.4 (CLK_IN) & U1.7 (JA4_MRCC), plus R5 (33R) from U1.6 (JA6_ODDR)
-        sch.place("Device:R", "R5", "33R", g(85.5), g(28), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire(sch.pin("R5", "2"), sch.pin("U1", "6"))
-        sch.wire_chain_mm([
-            (sch.pin("U3", "5").x / 1e6, g(50)),
-            (g(80), g(50)),
-            (g(80), g(30)),
-            (sch.pin("U1", "7").x / 1e6, g(30)),
-        ])
-        sch.wire_chain_mm([(g(80), g(33)), (g(62), g(33)), (g(62), g(24)), (sch.pin("U2", "4").x / 1e6, g(24))])
-        sch.junction_mm(g(80), g(33))
-        sch.wire_ortho(sch.pin("R5", "1"), v2(g(80), g(30)), hv_first=False)
-        sch.junction_mm(g(84), g(30))
-        sch.label_mm("CLK_65M", g(70), g(33))
+        stub_label(sch, r3["1"], "ADC_CLK", "L", 5.08)
+        stub_label(sch, r3["2"], "JA6_ODDR", "R", 5.08)
 
-        # I2C labels at U1.8 & U1.9 (placed inside right box margin)
-        sch.wire_mm(sch.pin("U1", "8").x / 1e6, g(21), g(105.5), g(21))
-        sch.label_mm("CK_SCL", g(105.5), g(21))
-        sch.wire_mm(sch.pin("U1", "9").x / 1e6, g(23), g(105.5), g(23))
-        sch.label_mm("CK_SDA", g(105.5), g(23))
+        # --- Right-Edge PLS Header `J3` <-> Standalone `Digilent PYNQ-Z1` (`U1`) ---
+        j3 = sch.place("PYNQSDR:Header_PLS_9_L", "J3", "PLS_1x09", g(218.44), g(111.76), footprint="PYNQSDR:PLS_1x09_V", ref_off=(0, -15.5), val_off=(0, 15.5))
+        u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_AD9226", "U1", "Digilent_PYNQ-Z1", g(264.16), g(91.44), exclude_board=True, ref_off=(0, -15.5), val_off=(0, 15.5))
 
-        # U1.10 GND + single PWR_FLAG on GND
-        g_u1 = sch.power("GND", g(106), g(35), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U1", "10"), g_u1)
-        pf_gnd = sch.pwr_flag(g(106), g(34), SSO.SSO_0)
-        sch.wire_mm(g(106), g(34), g(106), g(35))
-        sch.junction_mm(g(106), g(34))
+        hdr_nets = [
+            ("1", "+3V3"),
+            ("2", "JB_D7_0"),
+            ("3", "JA_D11_8"),
+            ("4", "JA7_OTR"),
+            ("5", "JA6_ODDR"),
+            ("6", "JA4_MRCC"),
+            ("7", "CK_SCL"),
+            ("8", "CK_SDA"),
+        ]
+        for pnum, nname in hdr_nets:
+            stub_label(sch, j3[pnum], nname, "L", 6.35 if pnum == "1" else 5.08, with_pwr_flag=(pnum == "1"))
+            stub_label(sch, u1[pnum], nname, "L", 5.08)
+        stub_gnd(sch, j3["9"], "L", 5.08, with_pwr_flag=True)
+        stub_gnd(sch, u1["9"], "L", 2.54)
 
         sch.finish()
 
-        # --- 2-Layer RF PCB Layout (`155 x 90 mm`) ---
+        # --- FR4 Perfboard Layout (`SKV232`: `31 x 26` holes) ---
         brd.sync_from_schematic()
-        rf = RfPcbHelper(brd, x1, y1, x2, y2, x_part=106.0)
+        pf = PerfboardPcbHelper(brd, board_code)
 
-        # Left-edge SMA (dy = 45.0 -> y = 80.0, facing -X outward!) + Top-edge 5V header J2 (dx = 10.0 -> x = 40.0)
-        brd.place_fp("J1", 30.0, 80.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
-        brd.place_fp("J2", 40.0, 39.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.4)
+        pf.place_grid("J1", 1, 7, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J2", 1, 21, ref_dx=2.8, ref_dy=-4.2)
+        pf.place_grid("J3", 31, 9, ref_dx=-2.6, ref_dy=-2.6)
 
-        # Dual clamping Schottky diodes + compact 7-pole Chebyshev LPF + FT37-43 Balun
-        brd.place_fp("D1", 38.0, 86.2, angle_deg=90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("D2", 42.5, 86.2, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("C1", 47.0, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L1", 53.2, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C2", 59.4, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L2", 65.6, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C3", 71.8, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L3", 78.0, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C4", 84.2, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("T1", 92.5, 82.54, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.6)
-        brd.place_fp("R1", 101.5, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("D1", 4, 8, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("D2", 4, 4, ref_dx=0.0, ref_dy=-2.2)
+        pf.place_grid("C1", 6, 8, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L1", 7, 7, ref_dx=3.8, ref_dy=-6.2, body_span=(0, -2, 3, 2))
+        pf.place_grid("C2", 11, 8, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L2", 12, 7, ref_dx=3.8, ref_dy=-6.2, body_span=(0, -2, 3, 2))
+        pf.place_grid("C3", 16, 8, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L3", 17, 7, ref_dx=3.8, ref_dy=-6.2, body_span=(0, -2, 3, 2))
+        pf.place_grid("C4", 20, 8, ref_dx=0.0, ref_dy=7.2)
 
-        # Ultra-low-noise LT3042 analog LDO island (top-left RF/Analog quadrant)
-        brd.place_fp("C5", 62.5, 44.5, angle_deg=-90.0, ref_dx=-4.4, ref_dy=0.0)
-        brd.place_fp("FB1", 69.0, 48.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-3.2)
-        brd.place_fp("C6", 74.0, 53.5, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("U4", 80.5, 50.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-4.5)
-        brd.place_fp("R2", 80.5, 58.0, angle_deg=0.0, ref_dx=0.0, ref_dy=4.2)
-        brd.place_fp("C7", 89.5, 53.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=5.2)
-        brd.place_fp("C8", 96.0, 53.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("T1", 16, 13, ref_dx=3.8, ref_dy=-3.8, body_span=(0, -1, 3, 3))
+        pf.place_grid("U2", 23, 5, ref_dx=6.3, ref_dy=-3.2, body_span=(-1, -1, 6, 8))
+        pf.place_grid("C8", 21, 3, ref_dx=-2.2, ref_dy=2.5)
+        pf.place_grid("C9", 21, 15, ref_dx=-2.2, ref_dy=2.5)
 
-        # Digital / Mixed-Signal Half: AD9226 (straddling/adjacent partition), Si5351A, PYNQ-Z1 HS PMOD
-        brd.place_fp("U2", 120.0, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-        brd.place_fp("C9", 104.0, 73.5, angle_deg=-90.0, ref_dx=-3.6, ref_dy=0.0)
+        pf.place_grid("FB1", 3, 21, ref_dx=2.5, ref_dy=-2.8)
+        pf.place_grid("C5", 5, 22, ref_dx=-3.4, ref_dy=2.5, body_span=(-1, 0, 1, 2))
+        pf.place_grid("U4", 8, 18, ref_dx=3.8, ref_dy=-3.0, body_span=(-1, -1, 4, 4))
+        pf.place_grid("R1", 7, 23, ref_dx=-2.4, ref_dy=2.5)
+        pf.place_grid("C6", 10, 23, ref_dx=2.4, ref_dy=2.5)
+        pf.place_grid("C7", 13, 19, ref_dx=3.6, ref_dy=2.5, body_span=(-1, 0, 1, 2))
 
-        brd.place_fp("U3", 120.0, 50.0, angle_deg=0.0, ref_dx=5.5, ref_dy=-9.8)
-        brd.place_fp("C10", 109.5, 45.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=-3.6)
-        brd.place_fp("R3", 109.5, 52.5, angle_deg=0.0, ref_dx=0.0, ref_dy=-2.6)
-        brd.place_fp("R4", 109.5, 57.5, angle_deg=0.0, ref_dx=0.0, ref_dy=2.6)
-        brd.place_fp("R5", 133.8, 87.16, angle_deg=0.0, ref_dx=0.0, ref_dy=-2.6)
+        pf.place_grid("U3", 18, 19, ref_dx=3.8, ref_dy=-3.0, body_span=(-1, -1, 4, 4))
+        pf.place_grid("C10", 16, 19, ref_dx=-2.2, ref_dy=2.5)
+        pf.place_grid("R2", 23, 20, ref_dx=2.5, ref_dy=-2.3)
+        pf.place_grid("R3", 25, 15, ref_dx=2.5, ref_dy=-2.3)
 
-        brd.place_fp("U1", 156.0, 77.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-21.5)
-
-        brd.commit_placements()
-
-        # 50-ohm HF RF Microstrip Chain (0.85 mm F.Cu along y = 80.0)
-        rf.rf_pads("J1", "1", "L1", "1")
-        rf.route_pads("D1", "2", "J1", "1", width_mm=0.50, mid_pts=[(38.0, 80.0)])
-        rf.route_pads("D2", "1", "J1", "1", width_mm=0.50, mid_pts=[(42.5, 80.0)])
-        rf.route_pads("C1", "1", "L1", "1", width_mm=0.55, mid_pts=[(47.0, 80.0)])
-
-        rf.rf_pads("L1", "2", "L2", "1")
-        rf.route_pads("C2", "1", "L1", "2", width_mm=0.55, mid_pts=[(59.4, 80.0)])
-
-        rf.rf_pads("L2", "2", "L3", "1")
-        rf.route_pads("C3", "1", "L2", "2", width_mm=0.55, mid_pts=[(71.8, 80.0)])
-
-        rf.rf_pads("L3", "2", "T1", "1")
-        rf.route_pads("C4", "1", "L3", "2", width_mm=0.55, mid_pts=[(84.2, 80.0)])
-
-        rf.rf_pads("T1", "4", "U2", "3")
-        rf.route_pads("R1", "1", "T1", "4", width_mm=0.55, mid_pts=[(101.5, 80.0)])
-
-        # +5V rail: U1.1 (137, 61.76) -> B.Cu top lane y=37.2 -> C5.1, J2.1, FB1.1
-        rf.sig_via_route(
-            "U1", "1",
-            via1=(137.0, 37.2),
-            via2=(67.0, 42.9),
-            r2="C5", p2="1",
-            b_mid=[(67.0, 37.2)],
-            width_mm=0.65,
+        pf.commit_and_index()
+        pf.route_all_nets(
+            priority_rf_nets=[],
+            priority_clk_nets=["ADC_CLK", "JA6_ODDR", "JA4_MRCC"],
+            power_nets=["+5V_ANA", "+3V3"],
         )
-        rf.route_pads("C5", "1", "J2", "1", width_mm=0.65, mid_pts=[(48.0, 42.9), (48.0, 39.0)])
-        rf.route_pads("C5", "1", "FB1", "1", width_mm=0.65, hv_first=True)
+        n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 
-        # LT3042 LDO: FB1.2 -> C6.1, U4.1, U4.2; U4.3 -> R2.1; U4.4 (+5VA) -> C7.1 -> C8.1 -> U2.1
-        rf.route_pads("FB1", "2", "U4", "1", width_mm=0.60, hv_first=True)
-        rf.route_pads("U4", "1", "U4", "2", width_mm=0.50, mid_pts=[(76.2, 48.0), (76.2, 50.0)])
-        rf.route_pads("C6", "1", "U4", "1", width_mm=0.50, mid_pts=[(74.0, 48.0)])
-        rf.route_pads("U4", "3", "R2", "1", width_mm=0.40, mid_pts=[(76.2, 52.0), (76.2, 58.0)])
+        pure_pcb = pp.read_bytes()
+        brd.place_mechanical(bench_fp, "H99", ox, oy)
+        brd.board.save()
+        render_bench_3d_png(pp, IMG_DIR / "pynq-sdr-p1-ad9226-3d.png", rotate="-34,0,22", zoom=0.29, pivot_cm="4.4,0,0")
 
-        rf.route_pads("U4", "4", "C7", "1", width_mm=0.65, mid_pts=[(89.5, 48.5)])
-        rf.route_pads("C7", "1", "C8", "1", width_mm=0.65, mid_pts=[(89.5, 48.5), (96.0, 48.5)])
-        rf.route_pads("C8", "1", "U2", "1", width_mm=0.65, mid_pts=[(99.5, 52.45), (99.5, 69.84)])
-
-        # +3V3 rail: U1.2 (137, 66.84) -> B.Cu -> U2.2 (109, 74.92), C9.1, U3.1 (114.5, 44.92), C10.1, R3.1, R4.1
-        rf.sig_via_route(
-            "U1", "2",
-            via1=(135.0, 66.84),
-            via2=(104.0, 71.0),
-            r2="C9", p2="1",
-            b_mid=[(135.0, 65.0), (104.0, 65.0)],
-            width_mm=0.60,
-        )
-        rf.route_pads("C9", "1", "U2", "2", width_mm=0.55, mid_pts=[(106.5, 72.45), (106.5, 74.92)])
-        rf.sig_via_route(
-            "U2", "2",
-            via1=(106.5, 71.0),
-            via2=(106.5, 57.5),
-            r2="R4", p2="1",
-            width_mm=0.55,
-        )
-        rf.route_pads("R4", "1", "R3", "1", width_mm=0.50, mid_pts=[(106.5, 57.5), (106.5, 52.5)])
-        rf.route_pads("R3", "1", "C10", "1", width_mm=0.50, mid_pts=[(106.5, 52.5), (106.5, 43.95)])
-        rf.route_pads("C10", "1", "U3", "1", width_mm=0.55, hv_first=False)
-
-        # Parallel 12-bit bus + OTR (straight clean F.Cu traces between U2 right row x=131 and U1 left row x=137!)
-        rf.route_pads("U2", "6", "U1", "3", width_mm=0.42, mid_pts=[(133.5, 72.38), (133.5, 71.92)])
-        rf.route_pads("U2", "7", "U1", "4", width_mm=0.42, mid_pts=[(134.5, 77.46), (134.5, 77.00)])
-        rf.route_pads("U2", "8", "U1", "5", width_mm=0.42, mid_pts=[(133.5, 82.54), (133.5, 82.08)])
-
-        # Clock tree: U3.5 (125.5, 50.0) -> R5.1 (132.75, 87.16) -> U1.7 (137.0, 92.24) & B.Cu -> U2.4 (109.0, 85.08); R5.2 -> U1.6
-        rf.route_pads("U3", "5", "R5", "1", width_mm=0.45, mid_pts=[(128.5, 50.0), (128.5, 84.5), (132.75, 84.5)])
-        rf.route_pads("R5", "1", "U1", "7", width_mm=0.45, mid_pts=[(133.2, 87.16), (133.2, 92.24)])
-        rf.sig_via_route(
-            "R5", "1",
-            via1=(133.2, 95.5),
-            via2=(106.5, 85.08),
-            r2="U2", p2="4",
-            b_mid=[(133.2, 98.5), (106.5, 98.5)],
-            width_mm=0.45,
-        )
-        rf.route_pads("R5", "2", "U1", "6", width_mm=0.42)
-
-        # I2C: U3.2 (SCL) & U3.3 (SDA) <-> R3.2 / R4.2 <-> U1.8 / U1.9 (nested top B.Cu lanes y=39.2 & y=41.2)
-        rf.route_pads("R3", "2", "U3", "2", width_mm=0.38, mid_pts=[(112.2, 52.5), (112.2, 47.46)])
-        rf.route_pads("R4", "2", "U3", "3", width_mm=0.38, mid_pts=[(113.0, 57.5), (113.0, 52.54)])
-        rf.sig_via_route(
-            "U3", "2",
-            via1=(117.5, 39.2),
-            via2=(180.5, 69.38),
-            r2="U1", p2="8",
-            b_mid=[(180.5, 39.2)],
-            width_mm=0.38,
-        )
-        rf.sig_via_route(
-            "U3", "3",
-            via1=(119.5, 41.2),
-            via2=(178.0, 74.46),
-            r2="U1", p2="9",
-            b_mid=[(178.0, 41.2)],
-            width_mm=0.38,
-        )
-
-        # Stitch SMD GND pads
-        rf.stitch_sma_gnd("J1")
-        rf.stitch_smd_gnd("D1", "1", dx=0.0, dy=1.85)
-        rf.stitch_smd_gnd("D2", "2", dx=0.0, dy=1.85)
-        for ref in ("C1", "C2", "C3", "C4", "R1", "C5", "C6", "C7", "C8", "C10"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.85)
-        rf.stitch_smd_gnd("C9", "2", dx=-1.9, dy=0.0)
-        rf.stitch_smd_gnd("T1", "2", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("T1", "3", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("U4", "5", dx=2.2, dy=0.0)
-        rf.stitch_smd_gnd("R2", "2", dx=1.9, dy=0.0)
-
-        rf.draw_board_frame_and_partition(
-            "PYNQ-Z1 SDR P1-AD9226 | 0.1-30 MHz HF DIRECT-SAMPLING 65 MSPS (155x90 mm)",
-            left_label="ANALOG / 30 MHz LPF, BALUN & LT3042",
-            right_label="DIGITAL / AD9226, Si5351A & ZYNQ PMOD",
-        )
-        n_gnd_vias = rf.finish_with_gnd_pour_and_stitching()
-
-    verify_board_strict(sp, pp)
+    pp.write_bytes(pure_pcb)
+    verify_board_strict(sp, pp, fr4_origin=(ox, oy))
     export_outputs_local(
         sch_path=sp,
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p1-ad9226-schematic.png",
         board_png_specs=[(IMG_DIR / "pynq-sdr-p1-ad9226-wiring.png", None)],
-        render_3d_specs=[{"out_png": IMG_DIR / "pynq-sdr-p1-ad9226-3d.png", "rotate": "-32,0,24", "zoom": 1.0}],
     )
-    return {"name": stem, "size_mm": (155, 90), "gnd_vias": n_gnd_vias}
+    return {"name": stem, "board": board_code, "size_mm": (90, 70), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
 
-# ---------------------------------------------------------------------------
-# 3. `p2-vna-tx` — Full-Duplex Scalar/Vector Network Analyzer & TX Exciter
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 3. `p2-vna-tx` — HF TX Exciter & 50R Bridge VNA on `SKV173` (`80x120 mm`)
+# ===========================================================================
 
 
-def build_p2_vna_tx() -> Dict[str, object]:
-    proj_dir = THIS_DIR / "p2-vna-tx"
+def build_p2_vna_tx() -> Dict:
     stem = "p2-vna-tx"
     docs_base = "pynq-sdr-p2-vna-tx"
-    x1, y1, x2, y2 = 30.0, 30.0, 190.0, 130.0  # 160 x 100 mm
+    board_code = "SKV173"
+    spec = plib.PERF_SPECS[board_code]
+    ox, oy = spec["origin"]
 
-    with open_project_pair(
-        proj_dir=proj_dir,
-        stem=stem,
-        custom_sym_libs=CUSTOM_SYMS,
-        custom_fp_libs=CUSTOM_FPS,
-        title="PYNQ-Z1 SDR Part 2 (Stage 1) — Full-Duplex Coherent VNA & Direct/Harmonic TX Exciter",
-        comment1="AD9708 125 MSPS DAC + 50 MHz LPF + 4x49.9R Directional Bridge + FT37-43 + AD9226 RX",
-    ) as (kicad, sch, brd, sp, pp):
-        # --- Schematic ---
-        sch.section_box(g(6), g(8), g(61), g(42), "TX 50 MHz LPF & 50R WHEATSTONE DIRECTIONAL BRIDGE")
-        sch.section_box(g(6), g(44), g(61), g(66), "LT3042 ULTRA-CLEAN DUAL DAC/ADC ANALOG RAILS")
-        sch.section_box(g(62), g(8), g(87), g(66), "AD9708 TX DAC & AD9226 RX ADC")
-        sch.section_box(g(89), g(8), g(114.5), g(66), "PYNQ-Z1 COHERENT VNA ENGINE")
+    def hole(c: int, r: int) -> Tuple[float, float]:
+        return (round(ox + (c - 1) * plib.PITCH, 4), round(oy + (r - 1) * plib.PITCH, 4))
 
-        # Left-edge VNA Ports: J1 (PORT 1 DUT / TX) at (g(11), g(17)) & J2 (PORT 2 S21 / RX) at (g(11), g(33))
-        sch.place("PYNQSDR:SMA_50R", "J1", "PORT1_DUT_S11", g(11), g(17), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.2))
-        g_j1 = sch.power("GND", g(14), g(21), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J1", "2"), g_j1)
+    bench_fp = plib.make_bench_3d_fp(
+        "p2_vna_tx",
+        board_code,
+        [
+            (hole(42, 6), "j4_pwr", 1, W_RED, 16.0),
+            (hole(42, 7), "pmod_jb", 1, W_BLU, 18.0),
+            (hole(42, 8), "pmod_ja", 1, W_CYN, 19.5),
+            (hole(42, 9), "pmod_ja", 2, W_ORG, 17.0),
+            (hole(42, 10), "pmod_ja", 3, W_YEL, 16.0),
+            (hole(42, 11), "pmod_jb", 3, W_BLK, 13.5),
+            (hole(42, 18), "pmod_ja", 4, W_GRN, 17.0),
+            (hole(42, 19), "ck_low", 1, W_BLU, 19.0),
+            (hole(42, 20), "ck_high", 1, W_YEL, 18.0),
+            (hole(42, 21), "ck_high", 2, W_PUR, 16.5),
+            (hole(42, 22), "ck_high", 3, W_PUR, 15.5),
+            (hole(42, 23), "ck_low", 3, W_BLK, 13.5),
+        ],
+    )
 
-        sch.place("PYNQSDR:SMA_50R", "J2", "PORT2_RX_S21", g(11), g(33), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.2))
-        g_j2 = sch.power("GND", g(14), g(37), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J2", "2"), g_j2)
+    proj_dir = THIS_DIR / "p2-vna-tx"
+    with open_project_pair(proj_dir, stem, CUSTOM_SYMS, CUSTOM_FPS, min_clearance_mm=0.20, min_track_width_mm=0.20) as (
+        _kicad,
+        sch,
+        brd,
+        sp,
+        pp,
+    ):
+        sch.section_box(10, 16, 223, 182, "Макетна плата FR4 SKV173 (80x120 мм, 42x30): ЦАП AD9708, ФНЧ 30 МГц, міст КСХ 49,9 Ом та АЦП AD9226")
+        sch.section_box(227, 30, 288, 154, "Штатна плата Digilent PYNQ-Z1")
 
-        # 50-Ohm Resistive Directional Wheatstone Bridge (4 x 49.9R: R2, R3, R4, R5) + Balun T1
-        # Bridge top drive node `BRG_DRV` fed from TX LPF:
-        #   Arm A (DUT): BRG_DRV -> R2 (49.9R) -> PORT1_NODE (J1.1 & T1.1 PRI+)
-        #   Arm B (Ref): BRG_DRV -> R3 (49.9R) -> REF_NODE (T1.2 PRI-) -> R4 (49.9R) -> GND
-        #   S21 / Detector return: T1.4 SEC+ + R5 (49.9R from J2.1 via C11) -> ADC RFIN_50R (terminated by R6 49.9R)
-        sch.place("Device:R", "R2", "49.9R", g(21.5), g(16), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.place("Device:R", "R3", "49.9R", g(21.5), g(23), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.place("Device:R", "R4", "49.9R", g(18), g(27.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-3.5, -1.0), val_off=(-3.5, 1.2))
-        g_r4 = sch.power("GND", g(18), g(31), SSO.SSO_0)
-        sch.wire(sch.pin("R4", "2"), g_r4)
+        # --- TX Chain (top row `y = 38.10`, flowing right-to-left from `AD9708` to `Bridge` & `PORT2`) ---
+        j2 = sch.place("PYNQSDR:SMA_50R", "J2", "PORT2_TX_TAP", g(20.32), g(40.64), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j2["2"], "R", 2.54)
+        r1 = sch.place("Device:R", "R1", "49.9R_0.1%", g(38.10), g(38.10), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
 
-        sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_BRG", g(29), g(29), SSO.SSO_0, footprint="PYNQSDR:Balun_FT37_43_SMD", ref_off=(0, -7.2), val_off=(0, 7.2))
+        c4 = sch.place("Device:C", "C4", "100pF_C0G", g(53.34), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.6, -1.8), val_off=(3.6, 1.8))
+        l3 = sch.place("Device:L", "L3", "360nH_T37-6", g(67.31), g(38.10), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.0), val_off=(0, 4.0))
+        c3 = sch.place("Device:C", "C3", "180pF_C0G", g(81.28), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.6, -1.8), val_off=(3.6, 1.8))
+        l2 = sch.place("Device:L", "L2", "430nH_T37-6", g(95.25), g(38.10), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.0), val_off=(0, 4.0))
+        c2 = sch.place("Device:C", "C2", "180pF_C0G", g(109.22), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.6, -1.8), val_off=(3.6, 1.8))
+        l1 = sch.place("Device:L", "L1", "360nH_T37-6", g(123.19), g(38.10), ori=SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_H", ref_off=(0, -4.0), val_off=(0, 4.0))
+        c1 = sch.place("Device:C", "C1", "100pF_C0G", g(137.16), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.6, -1.8), val_off=(3.6, 1.8))
 
-        # Wire PORT1_NODE (J1.1 -> R2.1 & T1.1)
-        sch.wire(sch.pin("J1", "1"), sch.pin("R2", "1"))
-        sch.wire_chain_mm([(g(17), g(16)), (g(17), g(28)), (sch.pin("T1", "1").x / 1e6, g(28))])
-        sch.junction_mm(g(17), g(16))
+        u2 = sch.place("PYNQSDR:AD9708_Module", "U2", "AD9708_125MSPS", g(165.10), g(40.64), footprint="PYNQSDR:Module_AD9708_5Pin", ref_off=(0, -13.0), val_off=(0, 13.0))
+        r7 = sch.place("Device:R", "R7", "33R", g(196.85), g(43.18), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
 
-        # Wire REF_NODE (R3.1 -> R4.1 & T1.2)
-        sch.wire_chain_mm([(sch.pin("R3", "1").x / 1e6, g(23)), (g(18), g(23)), (g(18), sch.pin("R4", "1").y / 1e6)])
-        sch.wire_chain_mm([(g(18), g(24)), (g(23), g(24)), (g(23), g(30)), (sch.pin("T1", "2").x / 1e6, g(30))])
-        sch.junction_mm(g(18), g(24))
+        sch.wire_ortho(j2["1"], r1["1"])
+        sch.wire(r1["2"], l3["1"])
+        sch.wire_ortho(c4["1"], v2n(c4["1"].x, l3["1"].y))
+        sch.junction(v2n(c4["1"].x, l3["1"].y))
+        stub_gnd(sch, c4["2"], "D", 2.54)
 
-        # Bridge Drive node `BRG_DRV` at x = g(25)
-        sch.wire_chain_mm([(sch.pin("R2", "2").x / 1e6, g(16)), (g(25), g(16)), (g(25), g(23)), (sch.pin("R3", "2").x / 1e6, g(23))])
+        sch.wire(l3["2"], l2["1"])
+        sch.wire_ortho(c3["1"], v2n(c3["1"].x, l3["2"].y))
+        sch.junction(v2n(c3["1"].x, l3["2"].y))
+        stub_gnd(sch, c3["2"], "D", 2.54)
 
-        # 7th-Order 50 MHz TX Reconstruction LPF between BRG_DRV (left) and AD9708 IOUT_50R (right):
-        # C4(68pF) - L3(220nH) - C3(150pF) - L2(270nH) - C2(150pF) - L1(220nH) - C1(68pF) + R1(49.9R DAC load)
-        for ref, val, ix in (("C4", "68pF", 28), ("C3", "150pF", 35), ("C2", "150pF", 42), ("C1", "68pF", 49)):
-            sch.place("Device:C", ref, val, g(ix), g(19.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.6, -1.0), val_off=(2.6, 1.2))
-            gp = sch.power("GND", g(ix), g(23), SSO.SSO_0)
-            sch.wire(sch.pin(ref, "2"), gp)
-        for ref, val, ix in (("L3", "220nH", 31.5), ("L2", "270nH", 38.5), ("L1", "220nH", 45.5)):
-            sch.place("Device:L", ref, val, g(ix), g(16), SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_SMD", ref_off=(0, -3.4), val_off=(0, 3.4))
+        sch.wire(l2["2"], l1["1"])
+        sch.wire_ortho(c2["1"], v2n(c2["1"].x, l2["2"].y))
+        sch.junction(v2n(c2["1"].x, l2["2"].y))
+        stub_gnd(sch, c2["2"], "D", 2.54)
 
-        sch.place("Device:R", "R1", "49.9R", g(54), g(19.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.2, -1.0), val_off=(2.2, 1.2))
-        g_r1 = sch.power("GND", g(54), g(23), SSO.SSO_0)
-        sch.wire(sch.pin("R1", "2"), g_r1)
+        sch.wire_ortho(l1["2"], u2["5"])
+        sch.wire_ortho(c1["1"], v2n(c1["1"].x, l1["2"].y))
+        sch.junction(v2n(c1["1"].x, l1["2"].y))
+        stub_gnd(sch, c1["2"], "D", 2.54)
 
-        sch.wire_mm(g(25), g(16), sch.pin("L3", "1").x / 1e6, g(16))
-        sch.junction_mm(g(25), g(16))
-        sch.wire_mm(g(28), g(16), g(28), sch.pin("C4", "1").y / 1e6)
-        sch.junction_mm(g(28), g(16))
-        sch.wire(sch.pin("L3", "2"), sch.pin("L2", "1"))
-        sch.wire_mm(g(35), g(16), g(35), sch.pin("C3", "1").y / 1e6)
-        sch.junction_mm(g(35), g(16))
-        sch.wire(sch.pin("L2", "2"), sch.pin("L1", "1"))
-        sch.wire_mm(g(42), g(16), g(42), sch.pin("C2", "1").y / 1e6)
-        sch.junction_mm(g(42), g(16))
-        sch.wire_mm(sch.pin("L1", "2").x / 1e6, g(16), g(56), g(16))
-        sch.wire_mm(g(49), g(16), g(49), sch.pin("C1", "1").y / 1e6)
-        sch.junction_mm(g(49), g(16))
-        sch.wire_mm(g(54), g(16), g(54), sch.pin("R1", "1").y / 1e6)
-        sch.junction_mm(g(54), g(16))
-        sch.label_mm("DAC_IOUT", g(56), g(16))
+        stub_label(sch, u2["1"], "+5V_DAC", "R", 5.08)
+        stub_label(sch, u2["2"], "CK_IO7_0", "R", 5.08)
+        sch.wire_ortho(u2["3"], r7["1"])
+        stub_label(sch, r7["2"], "IO8_DAC_CLK", "R", 5.08)
+        stub_gnd(sch, u2["4"], "R", 2.54)
 
-        # S21 Port 2 + Bridge Detector combiner into ADC_RFIN
-        g_t1s = sch.power("GND", g(35), g(33), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "3"), g_t1s)
+        # --- 49.9R 0.1% Wheatstone Return-Loss Bridge + Balun + AD9226 (`y = 86..106`) ---
+        j1 = sch.place("PYNQSDR:SMA_50R", "J1", "PORT1_DUT_S11", g(20.32), g(91.44), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j1["2"], "R", 2.54)
+        d1 = sch.place("Device:D_Schottky", "D1", "1N5711", g(35.56), g(101.60), ori=SSO.SSO_270, footprint="PYNQSDR:D_DO35_Span2V", ref_off=(2.8, -1.8), val_off=(2.8, 1.8))
+        d2 = sch.place("Device:D_Schottky", "D2", "1N5711", g(50.80), g(101.60), ori=SSO.SSO_90, footprint="PYNQSDR:D_DO35_Span2V", ref_off=(3.2, -1.8), val_off=(3.2, 1.8))
 
-        sch.place("Device:C", "C11", "100nF", g(21.5), g(32), SSO.SSO_90, footprint="PYNQSDR:C_0805_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.place("Device:R", "R5", "49.9R", g(28.5), g(38), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire(sch.pin("J2", "1"), sch.pin("C11", "1"))
-        sch.wire_chain_mm([(sch.pin("C11", "2").x / 1e6, g(32)), (g(25), g(32)), (g(25), g(38)), (sch.pin("R5", "1").x / 1e6, g(38))])
+        r2 = sch.place("Device:R", "R2", "49.9R_0.1%", g(63.50), g(76.20), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(-4.8, -1.8), val_off=(-4.8, 1.8))
+        r3 = sch.place("Device:R", "R3", "49.9R_0.1%", g(83.82), g(76.20), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        r4 = sch.place("Device:R", "R4", "49.9R_0.1%", g(83.82), g(104.14), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(4.8, -1.8), val_off=(4.8, 1.8))
+        t1 = sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(109.22), g(91.44), footprint="PYNQSDR:Balun_FT37_43_4Pin", ref_off=(0, -8.2), val_off=(0, 8.2))
+        u3 = sch.place("PYNQSDR:AD9226_Module", "U3", "AD9226_65MSPS", g(170.18), g(93.98), footprint="PYNQSDR:Module_AD9226_9Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
+        r6 = sch.place("Device:R", "R6", "33R", g(147.32), g(99.06), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.6), val_off=(0, 3.6))
 
-        sch.place("Device:R", "R6", "49.9R", g(44), g(35.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.6, -1.0), val_off=(2.6, 1.2))
-        g_r6 = sch.power("GND", g(44), g(39), SSO.SSO_0)
-        sch.wire(sch.pin("R6", "2"), g_r6)
+        # Connect TX_FILT (`r1["2"]` node at `x=48.26, y=38.10`) down into bridge top (`r2["1"]` & `r3["1"]`)
+        sch.wire_mm(48.26, 38.10, 48.26, r2["1"].y / 1e6)
+        sch.junction_mm(48.26, 38.10)
+        sch.wire_mm(48.26, r2["1"].y / 1e6, r3["1"].x / 1e6, r3["1"].y / 1e6)
+        sch.junction(r2["1"])
 
-        sch.wire_chain_mm([(sch.pin("T1", "4").x / 1e6, g(28)), (g(38), g(28)), (g(38), g(32)), (g(55), g(32))])
-        sch.wire_chain_mm([(sch.pin("R5", "2").x / 1e6, g(38)), (g(38), g(38)), (g(38), g(32))])
-        sch.junction_mm(g(38), g(32))
-        sch.wire_mm(g(44), g(32), g(44), sch.pin("R6", "1").y / 1e6)
-        sch.junction_mm(g(44), g(32))
-        sch.label_mm("ADC_RFIN", g(55), g(32))
+        # DUT arm (`J1` + `D1/D2` + `R2.2` + `T1.1`)
+        sch.wire_ortho(j1["1"], t1["1"])
+        sch.wire_ortho(d1["1"], v2n(d1["1"].x, t1["1"].y))
+        sch.junction(v2n(d1["1"].x, t1["1"].y))
+        stub_gnd(sch, d1["2"], "D", 2.54)
+        sch.wire_ortho(d2["2"], v2n(d2["2"].x, t1["1"].y))
+        sch.junction(v2n(d2["2"].x, t1["1"].y))
+        stub_gnd(sch, d2["1"], "D", 2.54)
+        sch.wire_ortho(r2["2"], v2n(r2["2"].x, t1["1"].y))
+        sch.junction(v2n(r2["2"].x, t1["1"].y))
 
-        # Power section: +5V -> FB1 -> U4 (LT3042) -> +5VA -> FB2 (VDD_DAC) & FB3 (VDD_ADC)
-        p5v_in = sch.power("+5V", g(10), g(48), SSO.SSO_0)
-        sch.place("Device:L_Ferrite", "FB1", "600R@100M", g(14.5), g(50), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire_ortho(p5v_in, sch.pin("FB1", "1"), hv_first=False)
-        sch.place("Device:C", "C5", "100nF", g(19), g(55.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.2, -1.0), val_off=(-2.2, 1.2))
-        g_c5 = sch.power("GND", g(19), g(59), SSO.SSO_0)
-        sch.wire(sch.pin("C5", "2"), g_c5)
+        # Reference arm (`R3.2` + `R4.1` + `T1.2`)
+        sch.wire(r3["2"], r4["1"])
+        sch.wire_ortho(t1["2"], v2n(r3["2"].x, t1["2"].y))
+        sch.junction(v2n(r3["2"].x, t1["2"].y))
+        stub_gnd(sch, r4["2"], "D", 2.54)
 
-        sch.place("PYNQSDR:LT3042_LDO", "U4", "LT3042", g(26), g(52), SSO.SSO_0, footprint="PYNQSDR:MSOP10_LT3042", ref_off=(0, -9.8), val_off=(0, 9.8))
-        sch.wire(sch.pin("FB1", "2"), sch.pin("U4", "1"))
-        sch.wire_mm(g(19), g(50), g(19), sch.pin("C5", "1").y / 1e6)
-        sch.junction_mm(g(19), g(50))
-        sch.wire_chain_mm([(g(20), g(50)), (g(20), g(52)), (sch.pin("U4", "2").x / 1e6, g(52))])
-        sch.junction_mm(g(20), g(50))
-        pf_vin = sch.pwr_flag(g(20), g(48), SSO.SSO_0)
-        sch.wire_mm(g(20), g(48), g(20), g(50))
+        stub_gnd(sch, t1["3"], "R", 2.54)
+        sch.wire_ortho(t1["4"], u3["3"])
 
-        sch.place("Device:R", "R7", "49.9k", g(22), g(58.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.6, -1.0), val_off=(2.6, 1.2))
-        sch.wire(sch.pin("U4", "3"), sch.pin("R7", "1"))
-        g_r7 = sch.power("GND", g(22), g(62), SSO.SSO_0)
-        sch.wire(sch.pin("R7", "2"), g_r7)
-        g_u4 = sch.power("GND", g(32), g(59), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U4", "5"), g_u4)
+        stub_label(sch, u3["1"], "+5V_ADC", "L", 5.08)
+        stub_label(sch, u3["2"], "+3V3", "L", 5.08)
+        sch.wire(u3["4"], r6["2"])
+        stub_label(sch, r6["1"], "JA6_ADC_CLK", "L", 3.81)
+        stub_gnd(sch, u3["5"], "D", 2.54)
+        stub_label(sch, u3["6"], "JB_D7_0", "R", 5.08)
+        stub_label(sch, u3["7"], "JA_D11_8", "R", 5.08)
+        stub_label(sch, u3["8"], "JA7_OTR", "R", 5.08)
+        stub_gnd(sch, u3["9"], "R", 2.54)
 
-        # Dual isolated ferrite branches from U4.4 (+5VA): FB2 -> VDD_DAC, FB3 -> VDD_ADC
-        sch.place("Device:L_Ferrite", "FB2", "600R@100M", g(37.5), g(48), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.place("Device:L_Ferrite", "FB3", "600R@100M", g(37.5), g(56), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire_chain_mm([(sch.pin("U4", "4").x / 1e6, g(50)), (g(33), g(50)), (g(33), g(48)), (sch.pin("FB2", "1").x / 1e6, g(48))])
-        sch.wire_chain_mm([(g(33), g(50)), (g(33), g(56)), (sch.pin("FB3", "1").x / 1e6, g(56))])
-        sch.junction_mm(g(33), g(50))
+        # --- Dual Ferrite-Isolated LT3042 LDO Power + Si5351A (`y = 142..167`) ---
+        j3 = sch.place("PYNQSDR:Term_KF301_2P", "J3", "+5V_EXT", g(20.32), g(139.70), footprint="PYNQSDR:KF301_2Pin_V", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j3["2"], "D", 2.54)
+        fb1 = sch.place("Device:FerriteBead", "FB1", "600R@100M", g(40.64), g(137.16), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.2))
+        c5 = sch.place("Device:C_Polarized", "C5", "10uF", g(50.80), g(147.32), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(-4.8, -1.8), val_off=(-4.8, 1.8))
+        u4 = sch.place("PYNQSDR:LT3042_NPN476", "U4", "LT3042_NPN476", g(71.12), g(142.24), footprint="PYNQSDR:Adapter_NPN476_LT3042", ref_off=(0, -10.5), val_off=(0, 10.5))
+        r5 = sch.place("Device:R", "R5", "49.9k_0.1%", g(58.42), g(165.10), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(-4.4, -1.8), val_off=(-4.4, 1.8))
+        c6 = sch.place("Device:C", "C6", "470nF_X7R", g(73.66), g(165.10), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
 
-        # Decoupling on VDD_DAC (C6 10uF + C7 100nF + PWR_FLAG)
-        sch.place("Device:C", "C6", "10uF", g(44), g(50.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        sch.place("Device:C", "C7", "100nF", g(50), g(50.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        g_c6 = sch.power("GND", g(44), g(54), SSO.SSO_0)
-        g_c7 = sch.power("GND", g(50), g(54), SSO.SSO_0)
-        sch.wire(sch.pin("C6", "2"), g_c6)
-        sch.wire(sch.pin("C7", "2"), g_c7)
-        sch.wire_mm(sch.pin("FB2", "2").x / 1e6, g(48), g(58), g(48))
-        sch.wire_mm(g(44), g(48), g(44), sch.pin("C6", "1").y / 1e6)
-        sch.junction_mm(g(44), g(48))
-        sch.wire_mm(g(50), g(48), g(50), sch.pin("C7", "1").y / 1e6)
-        sch.junction_mm(g(50), g(48))
-        pf_dac = sch.pwr_flag(g(42), g(46), SSO.SSO_0)
-        sch.wire_mm(g(42), g(46), g(42), g(48))
-        sch.junction_mm(g(42), g(48))
-        sch.label_mm("VDD_DAC", g(58), g(48))
+        fb2 = sch.place("Device:FerriteBead", "FB2", "600R@100M", g(102.87), g(134.62), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.0), val_off=(1.5, 4.2))
+        c7 = sch.place("Device:C_Polarized", "C7", "10uF", g(116.84), g(144.78), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+        fb3 = sch.place("Device:FerriteBead", "FB3", "600R@100M", g(102.87), g(157.48), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.0), val_off=(1.5, 4.2))
+        c8 = sch.place("Device:C_Polarized", "C8", "10uF", g(116.84), g(165.10), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
 
-        # Decoupling on VDD_ADC (C8 10uF + C9 100nF + PWR_FLAG)
-        sch.place("Device:C", "C8", "10uF", g(44), g(59.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        sch.place("Device:C", "C9", "100nF", g(50), g(59.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        g_c8 = sch.power("GND", g(44), g(63), SSO.SSO_0)
-        g_c9 = sch.power("GND", g(50), g(63), SSO.SSO_0)
-        sch.wire(sch.pin("C8", "2"), g_c8)
-        sch.wire(sch.pin("C9", "2"), g_c9)
-        sch.wire_mm(sch.pin("FB3", "2").x / 1e6, g(56), g(58), g(56))
-        sch.wire_mm(g(44), g(56), g(44), sch.pin("C8", "1").y / 1e6)
-        sch.junction_mm(g(44), g(56))
-        sch.wire_mm(g(50), g(56), g(50), sch.pin("C9", "1").y / 1e6)
-        sch.junction_mm(g(50), g(56))
-        pf_adc = sch.pwr_flag(g(42), g(55), SSO.SSO_0)
-        sch.wire_mm(g(42), g(55), g(42), g(56))
-        sch.junction_mm(g(42), g(56))
-        sch.label_mm("VDD_ADC", g(58), g(56))
+        sch.wire_ortho(j3["1"], fb1["1"])
+        sch.wire_ortho(fb1["2"], u4["1"])
+        sch.wire_ortho(u4["2"], v2n(u4["1"].x - 2540000, u4["1"].y))
+        sch.junction(v2n(u4["1"].x - 2540000, u4["1"].y))
+        sch.wire_ortho(c5["1"], v2n(c5["1"].x, fb1["2"].y))
+        sch.junction(v2n(c5["1"].x, fb1["2"].y))
+        stub_gnd(sch, c5["2"], "D", 2.54)
+        p_f5 = sch.pwr_flag(fb1["2"].x / 1e6, fb1["2"].y / 1e6 - 5.08)
+        sch.wire(p_f5, fb1["2"])
+        sch.junction(fb1["2"])
 
-        # U2: AD9708_DAC at (g(74), g(20)):
-        # 1=VDD_5V(g(69),g(17)), 2=DB7_0(g(69),g(19)), 3=CLOCK(g(69),g(21)), 4=AGND(g(69),g(23)), 5=IOUT_50R(g(79),g(19))
-        sch.place("PYNQSDR:AD9708_DAC", "U2", "AD9708_125MSPS", g(74), g(20), SSO.SSO_0, footprint="PYNQSDR:AD9708_Module_5Pin", ref_off=(0, -12.2), val_off=(0, 12.2))
-        sch.wire_mm(g(64), g(17), sch.pin("U2", "1").x / 1e6, g(17))
-        sch.label_mm("VDD_DAC", g(64), g(17))
-        sch.wire_mm(g(64), g(19), sch.pin("U2", "2").x / 1e6, g(19))
-        sch.label_mm("DAC_DB7_0", g(64), g(19))
-        sch.wire_mm(g(64), g(21), sch.pin("U2", "3").x / 1e6, g(21))
-        sch.label_mm("DAC_CLK", g(64), g(21))
-        g_u2 = sch.power("GND", g(66), g(25), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U2", "4"), g_u2)
-        sch.wire_mm(sch.pin("U2", "5").x / 1e6, g(19), g(80.5), g(19))
-        sch.label_mm("DAC_IOUT", g(80.5), g(19), size_mm=1.05)
+        y_set = r5["1"].y - 5080000
+        sch.wire(u4["3"], v2n(u4["3"].x, y_set))
+        sch.wire(v2n(r5["1"].x, y_set), v2n(c6["1"].x, y_set))
+        sch.junction(v2n(u4["3"].x, y_set))
+        sch.wire(r5["1"], v2n(r5["1"].x, y_set))
+        sch.wire(c6["1"], v2n(c6["1"].x, y_set))
+        stub_gnd(sch, r5["2"], "D", 2.54)
+        stub_gnd(sch, c6["2"], "D", 2.54)
+        stub_gnd(sch, u4["5"], "R", 2.54)
 
-        # U3: AD9226_65MSPS at (g(74), g(48)):
-        # 1=+5V_ANA(g(68),g(43)), 2=+3V3_IO(g(68),g(45)), 3=RFIN_50R(g(68),g(47)), 4=CLK_IN(g(68),g(50)),
-        # 5=AGND(g(68),g(53)), 6=D7_0(g(80),g(44)), 7=D11_8(g(80),g(46)), 8=OTR(g(80),g(49)), 9=DGND(g(80),g(53))
-        sch.place("PYNQSDR:AD9226_65MSPS", "U3", "AD9226_65MSPS", g(74), g(48), SSO.SSO_0, footprint="PYNQSDR:AD9226_Module_9Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.wire_mm(g(63), g(43), sch.pin("U3", "1").x / 1e6, g(43))
-        sch.label_mm("VDD_ADC", g(63), g(43))
+        sch.wire_mm(u4["4"].x / 1e6, u4["4"].y / 1e6, 88.90, u4["4"].y / 1e6)
+        sch.wire_ortho(v2(88.90, u4["4"].y / 1e6), fb2["1"], hv_first=False)
+        sch.wire_ortho(v2(88.90, u4["4"].y / 1e6), fb3["1"], hv_first=False)
+        sch.junction_mm(88.90, u4["4"].y / 1e6)
 
-        p3v3_u3 = sch.power("+3V3", g(63), g(41), SSO.SSO_0)
-        sch.wire_chain_mm([(g(63), g(41)), (g(66), g(41)), (g(66), g(45)), (sch.pin("U3", "2").x / 1e6, g(45))])
-        sch.place("Device:C", "C10", "100nF", g(63), g(58.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        p3v3_c10 = sch.power("+3V3", g(63), g(55), SSO.SSO_0)
-        g_c10 = sch.power("GND", g(63), g(62), SSO.SSO_0)
-        sch.wire(p3v3_c10, sch.pin("C10", "1"))
-        sch.wire(sch.pin("C10", "2"), g_c10)
+        sch.wire_mm(fb2["2"].x / 1e6, fb2["2"].y / 1e6, 123.19, fb2["2"].y / 1e6)
+        sch.label_mm("+5V_DAC", 123.19, fb2["2"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        sch.wire_ortho(c7["1"], v2n(c7["1"].x, fb2["2"].y))
+        sch.junction(v2n(c7["1"].x, fb2["2"].y))
+        stub_gnd(sch, c7["2"], "D", 2.54)
+        p_fdac = sch.pwr_flag(fb2["2"].x / 1e6, fb2["2"].y / 1e6 - 5.08)
+        sch.wire(p_fdac, fb2["2"])
+        sch.junction(fb2["2"])
 
-        sch.wire_mm(g(63), g(47), sch.pin("U3", "3").x / 1e6, g(47))
-        sch.label_mm("ADC_RFIN", g(63), g(47))
-        sch.wire_mm(g(63), g(50), sch.pin("U3", "4").x / 1e6, g(50))
-        sch.label_mm("ADC_CLK", g(63), g(50))
+        sch.wire_mm(fb3["2"].x / 1e6, fb3["2"].y / 1e6, 123.19, fb3["2"].y / 1e6)
+        sch.label_mm("+5V_ADC", 123.19, fb3["2"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        sch.wire_ortho(c8["1"], v2n(c8["1"].x, fb3["2"].y))
+        sch.junction(v2n(c8["1"].x, fb3["2"].y))
+        stub_gnd(sch, c8["2"], "D", 2.54)
+        p_fadc = sch.pwr_flag(fb3["2"].x / 1e6, fb3["2"].y / 1e6 - 5.08)
+        sch.wire(p_fadc, fb3["2"])
+        sch.junction(fb3["2"])
 
-        g_u3a = sch.power("GND", g(66), g(55), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U3", "5"), g_u3a)
-        g_u3d = sch.power("GND", g(82), g(55), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U3", "9"), g_u3d)
+        u5 = sch.place("PYNQSDR:Si5351A_Breakout", "U5", "Si5351A_211001", g(161.29), g(147.32), footprint="PYNQSDR:Module_Si5351A_5Pin", ref_off=(0, -13.0), val_off=(0, 13.0))
+        c9 = sch.place("Device:C", "C9", "100nF", g(137.16), g(165.10), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(3.6, -1.8), val_off=(3.6, 1.8))
+        r8 = sch.place("Device:R", "R8", "33R", g(184.15), g(144.78), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
 
-        sch.nc(sch.pin("U3", "7"))
-        sch.nc(sch.pin("U3", "8"))
+        stub_label(sch, u5["1"], "+3V3", "L", 5.08)
+        stub_label(sch, u5["2"], "CK_SCL", "L", 5.08)
+        stub_label(sch, u5["3"], "CK_SDA", "L", 5.08)
+        stub_gnd(sch, u5["4"], "L", 2.54)
+        sch.wire_ortho(u5["5"], r8["1"])
+        stub_label(sch, r8["2"], "JA4_MRCC", "R", 5.08)
 
-        # U1: PYNQ_Z1_VNA at (g(100), g(44)):
-        # 1=5V0_OUT(g(93),g(39)), 2=3V3_OUT(g(93),g(41)), 5=PMOD_D11_0(g(93),g(44)), 6=JA6_ADC_CLK(g(93),g(46)),
-        # 7=GND(g(93),g(49)), 3=CK_IO7_0(g(107),g(41)), 4=CK8_DAC_CLK(g(107),g(43))
-        sch.place("PYNQSDR:PYNQ_Z1_VNA", "U1", "PYNQ-Z1_VNA", g(100), g(44), SSO.SSO_0, footprint="PYNQSDR:PYNQ_Z1_Module_7Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        p5v_u1 = sch.power("+5V", g(91), g(36), SSO.SSO_0)
-        sch.wire_ortho(p5v_u1, sch.pin("U1", "1"), hv_first=False)
-        p3v3_u1 = sch.power("+3V3", g(90), g(38), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u1, sch.pin("U1", "2"), hv_first=False)
+        stub_label(sch, c9["1"], "+3V3", "L", 5.08)
+        stub_gnd(sch, c9["2"], "D", 2.54)
 
-        sch.wire(sch.pin("U3", "6"), sch.pin("U1", "5"))
-        sch.wire_mm(g(89), g(46), sch.pin("U1", "6").x / 1e6, g(46))
-        sch.label_mm("ADC_CLK", g(89), g(46))
+        # --- Dual Right-Edge PLS Headers `J4, J5` <-> Standalone `Digilent PYNQ-Z1` (`U1`) ---
+        j4 = sch.place("PYNQSDR:Header_PLS_6_L", "J4", "PLS_1x06_RX", g(212.09), g(73.66), footprint="PYNQSDR:PLS_1x06_V", ref_off=(0, -12.6), val_off=(0, 12.6))
+        j5 = sch.place("PYNQSDR:Header_PLS_6_L", "J5", "PLS_1x06_TX", g(212.09), g(121.92), footprint="PYNQSDR:PLS_1x06_V", ref_off=(0, -12.6), val_off=(0, 12.6))
+        u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_VNA", "U1", "Digilent_PYNQ-Z1", g(265.43), g(91.44), exclude_board=True, ref_off=(0, -19.0), val_off=(0, 19.0))
 
-        sch.wire_mm(sch.pin("U1", "3").x / 1e6, g(41), g(107.5), g(41))
-        sch.label_mm("DAC_DB7_0", g(107.5), g(41), size_mm=1.02)
-        sch.wire_mm(sch.pin("U1", "4").x / 1e6, g(43), g(107.5), g(43))
-        sch.label_mm("DAC_CLK", g(107.5), g(43), size_mm=1.02)
+        for pnum, nname in (("1", "+3V3"), ("2", "JB_D7_0"), ("3", "JA_D11_8"), ("4", "JA7_OTR"), ("5", "JA6_ADC_CLK")):
+            stub_label(sch, j4[pnum], nname, "L", 6.35 if pnum == "1" else 5.08, with_pwr_flag=(pnum == "1"))
+            stub_label(sch, u1[pnum], nname, "L", 5.08)
+        stub_gnd(sch, j4["6"], "L", 5.08, with_pwr_flag=True)
 
-        g_u1 = sch.power("GND", g(91), g(53), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U1", "7"), g_u1)
-        pf_gnd = sch.pwr_flag(g(91), g(52), SSO.SSO_0)
-        sch.wire_mm(g(91), g(52), g(91), g(53))
-        sch.junction_mm(g(91), g(52))
+        for jp, up, nname in (("1", "6", "JA4_MRCC"), ("2", "7", "CK_IO7_0"), ("3", "8", "IO8_DAC_CLK"), ("4", "9", "CK_SCL"), ("5", "10", "CK_SDA")):
+            stub_label(sch, j5[jp], nname, "L", 5.08)
+            stub_label(sch, u1[up], nname, "L", 5.08)
+        stub_gnd(sch, j5["6"], "L", 2.54)
+        stub_gnd(sch, u1["11"], "L", 2.54)
 
         sch.finish()
 
-        # --- 2-Layer RF PCB Layout (`160 x 100 mm`) ---
+        # --- FR4 Perfboard Layout (`SKV173`: `42 x 30` holes) ---
         brd.sync_from_schematic()
-        rf = RfPcbHelper(brd, x1, y1, x2, y2, x_part=106.0)
+        pf = PerfboardPcbHelper(brd, board_code)
 
-        # Left-edge SMAs spaced 40 mm vertically (>= 18 mm!): J1 at y=55 (dy=25), J2 at y=95 (dy=65)
-        brd.place_fp("J1", 30.0, 55.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
-        brd.place_fp("J2", 30.0, 95.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
+        pf.place_grid("J2", 1, 5, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J1", 1, 13, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J3", 1, 25, ref_dx=2.8, ref_dy=-4.2)
+        pf.place_grid("J4", 42, 6, ref_dx=-2.6, ref_dy=-2.6)
+        pf.place_grid("J5", 42, 18, ref_dx=-2.6, ref_dy=-2.6)
 
-        # Resistive Wheatstone Directional Bridge + FT37-43 Balun (left RF front-end)
-        brd.place_fp("R2", 42.5, 55.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-2.8)
-        brd.place_fp("R3", 42.5, 62.0, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R4", 37.5, 67.0, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("T1", 56.0, 74.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-7.2)
-        brd.place_fp("C11", 43.0, 95.0, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R5", 56.0, 95.0, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R6", 73.0, 95.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("R1", 5, 5, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C4", 10, 6, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L3", 11, 6, ref_dx=3.8, ref_dy=-6.0, body_span=(0, -2, 3, 2))
+        pf.place_grid("C3", 15, 6, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L2", 16, 6, ref_dx=3.8, ref_dy=-6.0, body_span=(0, -2, 3, 2))
+        pf.place_grid("C2", 20, 6, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("L1", 21, 6, ref_dx=3.8, ref_dy=-6.0, body_span=(0, -2, 3, 2))
+        pf.place_grid("C1", 25, 6, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("U2", 28, 4, ref_dx=5.0, ref_dy=-3.0, body_span=(-1, -1, 5, 6))
+        pf.place_grid("R7", 35, 8, ref_dx=2.5, ref_dy=-2.2)
 
-        # 7th-Order 50 MHz TX Reconstruction LPF (x = 49 .. 98 along y = 55.0)
-        brd.place_fp("C4", 49.0, 48.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
-        brd.place_fp("L3", 55.5, 55.0, angle_deg=0.0, ref_dx=0.0, ref_dy=6.4)
-        brd.place_fp("C3", 62.0, 48.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
-        brd.place_fp("L2", 68.5, 55.0, angle_deg=0.0, ref_dx=0.0, ref_dy=6.4)
-        brd.place_fp("C2", 75.0, 48.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
-        brd.place_fp("L1", 81.5, 55.0, angle_deg=0.0, ref_dx=0.0, ref_dy=6.4)
-        brd.place_fp("C1", 88.0, 48.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
-        brd.place_fp("R1", 93.0, 48.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
+        pf.place_grid("D1", 4, 14, ref_dx=0.0, ref_dy=7.2)
+        pf.place_grid("D2", 5, 10, ref_dx=2.2, ref_dy=-2.2)
+        pf.place_grid("R2", 8, 9, ref_dx=-2.3, ref_dy=3.8)
+        pf.place_grid("R3", 11, 10, ref_dx=2.3, ref_dy=3.8)
+        pf.place_grid("R4", 11, 15, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("T1", 16, 13, ref_dx=3.8, ref_dy=-3.8, body_span=(0, -1, 3, 3))
+        pf.place_grid("U3", 27, 13, ref_dx=6.3, ref_dy=-3.2, body_span=(-1, -1, 6, 8))
+        pf.place_grid("R6", 35, 12, ref_dx=2.5, ref_dy=-2.2)
 
-        # LT3042 + Dual Ferrite Decoupling Island (bottom-left analog power bay)
-        brd.place_fp("FB1", 52.0, 110.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-3.2)
-        brd.place_fp("C5", 57.5, 115.5, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("U4", 64.0, 112.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-4.5)
-        brd.place_fp("R7", 64.0, 119.5, angle_deg=0.0, ref_dx=-4.8, ref_dy=0.0)
-        brd.place_fp("FB2", 76.0, 106.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-3.2)
-        brd.place_fp("C6", 83.5, 102.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-5.2)
-        brd.place_fp("C7", 89.5, 102.5, angle_deg=90.0, ref_dx=0.0, ref_dy=-4.6)
-        brd.place_fp("FB3", 76.0, 113.0, angle_deg=0.0, ref_dx=0.0, ref_dy=3.2)
-        brd.place_fp("C8", 83.5, 116.5, angle_deg=-90.0, ref_dx=-4.2, ref_dy=0.0)
-        brd.place_fp("C9", 89.5, 116.5, angle_deg=-90.0, ref_dx=3.6, ref_dy=0.0)
+        pf.place_grid("FB1", 3, 25, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C5", 5, 26, ref_dx=-3.4, ref_dy=2.5, body_span=(-1, 0, 1, 2))
+        pf.place_grid("U4", 8, 23, ref_dx=3.8, ref_dy=-2.8, body_span=(-1, -1, 4, 4))
+        pf.place_grid("R5", 7, 27, ref_dx=-2.3, ref_dy=2.5)
+        pf.place_grid("C6", 10, 27, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("FB2", 13, 22, ref_dx=2.5, ref_dy=-2.3)
+        pf.place_grid("C7", 17, 22, ref_dx=3.6, ref_dy=2.5, body_span=(-1, 0, 1, 2))
+        pf.place_grid("FB3", 13, 26, ref_dx=2.5, ref_dy=-2.3)
+        pf.place_grid("C8", 19, 26, ref_dx=3.6, ref_dy=2.5, body_span=(-1, 0, 1, 2))
 
-        # Mixed-Signal / Digital Right Half:
-        # U2 AD9708 rotated 180 deg -> Pin 5 (IOUT_50R) faces LEFT (-X) at (111, 55.0) straight into TX LPF!
-        brd.place_fp("U2", 120.0, 55.0, angle_deg=180.0, ref_dx=0.0, ref_dy=-12.2)
-        brd.place_fp("U3", 120.0, 95.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-        brd.place_fp("C10", 102.5, 88.5, angle_deg=90.0, ref_dx=-3.6, ref_dy=0.0)
-        brd.place_fp("U1", 160.0, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-19.2)
+        pf.place_grid("U5", 24, 23, ref_dx=3.8, ref_dy=-3.0, body_span=(-1, -1, 4, 4))
+        pf.place_grid("C9", 22, 23, ref_dx=-2.3, ref_dy=2.5)
+        pf.place_grid("R8", 29, 24, ref_dx=2.5, ref_dy=-2.3)
 
-        brd.commit_placements()
-
-        # 50-Ohm TX Reconstruction LPF & Wheatstone Bridge (0.85 mm F.Cu)
-        rf.rf_pads("U2", "5", "L1", "2")
-        rf.route_pads("R1", "1", "U2", "5", width_mm=0.55, mid_pts=[(93.0, 55.0)])
-        rf.route_pads("C1", "1", "L1", "2", width_mm=0.55, mid_pts=[(88.0, 55.0)])
-        rf.rf_pads("L1", "1", "L2", "2")
-        rf.route_pads("C2", "1", "L1", "1", width_mm=0.55, mid_pts=[(75.0, 55.0)])
-        rf.rf_pads("L2", "1", "L3", "2")
-        rf.route_pads("C3", "1", "L2", "1", width_mm=0.55, mid_pts=[(62.0, 55.0)])
-        rf.rf_pads("L3", "1", "R2", "2")
-        rf.route_pads("C4", "1", "L3", "1", width_mm=0.55, mid_pts=[(49.0, 55.0)])
-        rf.route_pads("R2", "2", "R3", "2", width_mm=0.65, mid_pts=[(46.5, 55.0), (46.5, 62.0)])
-
-        # Bridge Port 1 & Reference arms -> FT37-43 Balun T1
-        rf.rf_pads("J1", "1", "R2", "1")
-        rf.sig_via_route(
-            "R2", "1",
-            via1=(39.5, 58.5),
-            via2=(48.8, 58.5),
-            r2="T1", p2="1",
-            width_mm=0.65,
+        pf.commit_and_index()
+        pf.route_all_nets(
+            priority_clk_nets=["IO8_DAC_CLK", "JA6_ADC_CLK", "JA4_MRCC"],
+            power_nets=["+5V_DAC", "+5V_ADC", "+3V3"],
         )
-        rf.route_pads("R3", "1", "R4", "1", width_mm=0.60, mid_pts=[(37.5, 62.0)])
-        rf.route_pads("R4", "1", "T1", "2", width_mm=0.60, mid_pts=[(44.0, 65.95), (44.0, 76.54)])
+        n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 
-        # RX Detector & Port 2 S21 -> U3.3 (109.0, 95.0)
-        rf.rf_pads("J2", "1", "C11", "1")
-        rf.rf_pads("C11", "2", "R5", "1")
-        rf.rf_pads("R5", "2", "U3", "3", mid_pts=[(66.0, 95.0), (66.0, 93.2), (109.0, 93.2)])
-        rf.route_pads("T1", "4", "R5", "2", width_mm=0.65, mid_pts=[(66.0, 71.46), (66.0, 93.2)])
-        rf.route_pads("R6", "1", "R5", "2", width_mm=0.55, mid_pts=[(73.0, 93.2)])
+        pure_pcb = pp.read_bytes()
+        brd.place_mechanical(bench_fp, "H99", ox, oy)
+        brd.board.save()
+        render_bench_3d_png(pp, IMG_DIR / "pynq-sdr-p2-vna-3d.png", rotate="-34,0,22", zoom=0.34, pivot_cm="4.4,0,0")
 
-        # +5V input: U1.1 (141, 64.76) -> F.Cu top-over -> outer B.Cu x=187.5 -> FB1.1 (50.7, 110.0)
-        rf.route_pts([(141.0, 64.76), (141.0, 59.0), (187.5, 59.0)], "+5V", layer=BL.BL_F_Cu, width_mm=0.65)
-        brd.via(187.5, 59.0, "+5V")
-        rf.vias_placed.append((187.5, 59.0, "+5V"))
-        rf.route_pts([(187.5, 59.0), (187.5, 121.0), (48.0, 121.0), (48.0, 110.0)], "+5V", layer=BL.BL_B_Cu, width_mm=0.65)
-        brd.via(48.0, 110.0, "+5V")
-        rf.vias_placed.append((48.0, 110.0, "+5V"))
-        rf.route_pts([(48.0, 110.0), rf.xy("FB1", "1")], "+5V", layer=BL.BL_F_Cu, width_mm=0.65)
-        rf.route_pads("FB1", "2", "U4", "1", width_mm=0.60, hv_first=True)
-        rf.route_pads("U4", "1", "U4", "2", width_mm=0.50, mid_pts=[(59.8, 110.0), (59.8, 112.0)])
-        rf.route_pads("C5", "1", "U4", "1", width_mm=0.50, mid_pts=[(57.5, 110.0)])
-        rf.route_pads("U4", "3", "R7", "1", width_mm=0.40, mid_pts=[(59.8, 114.0), (59.8, 119.5)])
-
-        # +5VA output (U4.4 at (66.6, 110.5)) -> FB2.1 (74.7, 106.0) & FB3.1 (74.7, 113.0)
-        rf.route_pads("U4", "4", "FB2", "1", width_mm=0.65, mid_pts=[(71.0, 110.5), (71.0, 106.0)])
-        rf.route_pads("U4", "4", "FB3", "1", width_mm=0.65, mid_pts=[(71.0, 110.5), (71.0, 113.0)])
-
-        # VDD_DAC: FB2.2 (77.3, 106.0) -> C6.1 -> C7.1 -> B.Cu -> U2.1 (129.0, 62.62)
-        rf.route_pads("FB2", "2", "C6", "1", width_mm=0.60, mid_pts=[(83.5, 106.0)])
-        rf.route_pads("C6", "1", "C7", "1", width_mm=0.60, mid_pts=[(83.5, 106.0), (89.5, 106.0)])
-        rf.sig_via_route(
-            "C7", "1",
-            via1=(93.5, 106.0),
-            via2=(125.0, 62.62),
-            r2="U2", p2="1",
-            b_mid=[(93.5, 68.0), (125.0, 68.0)],
-            width_mm=0.60,
-        )
-
-        # VDD_ADC: FB3.2 (77.3, 113.0) -> C8.1 -> C9.1 -> B.Cu -> U3.1 (109.0, 84.84)
-        rf.route_pads("FB3", "2", "C8", "1", width_mm=0.60, mid_pts=[(83.5, 113.0)])
-        rf.route_pads("C8", "1", "C9", "1", width_mm=0.60, mid_pts=[(83.5, 113.0), (89.5, 113.0)])
-        rf.sig_via_route(
-            "C9", "1",
-            via1=(96.5, 113.0),
-            via2=(103.5, 82.0),
-            r2="U3", p2="1",
-            b_mid=[(96.5, 82.0)],
-            width_mm=0.60,
-        )
-
-        # +3V3: U1.2 (141, 72.38) -> B.Cu -> U3.2 (109, 89.92) & C10.1
-        rf.sig_via_route(
-            "U1", "2",
-            via1=(138.5, 72.38),
-            via2=(106.0, 89.55),
-            r2="C10", p2="1",
-            b_mid=[(106.0, 72.38)],
-            width_mm=0.55,
-        )
-        rf.route_pads("C10", "1", "U3", "2", width_mm=0.55, mid_pts=[(106.0, 89.55), (106.0, 89.92)])
-
-        # Digital buses: U3.6 -> U1.5, U1.6 -> U3.4, U1.3 -> U2.2, U1.4 -> U2.3
-        rf.route_pads("U3", "6", "U1", "5", width_mm=0.45, mid_pts=[(135.0, 87.38), (135.0, 80.0)])
-        rf.sig_via_route(
-            "U1", "6",
-            via1=(138.5, 87.62),
-            via2=(105.5, 100.08),
-            r2="U3", p2="4",
-            b_mid=[(138.5, 114.0), (105.5, 114.0)],
-            width_mm=0.45,
-        )
-        rf.sig_via_route(
-            "U1", "3",
-            via1=(182.0, 74.92),
-            via2=(133.5, 57.54),
-            r2="U2", p2="2",
-            b_mid=[(182.0, 44.0), (133.5, 44.0)],
-            width_mm=0.45,
-        )
-        rf.sig_via_route(
-            "U1", "4",
-            via1=(184.5, 85.08),
-            via2=(131.0, 52.46),
-            r2="U2", p2="3",
-            b_mid=[(184.5, 41.5), (131.0, 41.5)],
-            width_mm=0.45,
-        )
-
-        # Stitch SMD GND pads
-        rf.stitch_sma_gnd("J1")
-        rf.stitch_sma_gnd("J2")
-        for ref in ("C1", "C2", "C3", "C4", "R1", "C6", "C7"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=-1.85)
-        rf.stitch_smd_gnd("C10", "2", dx=-1.9, dy=0.0)
-        for ref in ("R4", "R6", "C5", "C8", "C9"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.85)
-        rf.stitch_smd_gnd("T1", "3", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("U4", "5", dx=2.2, dy=0.0)
-        rf.stitch_smd_gnd("R7", "2", dx=1.9, dy=0.0)
-
-        rf.draw_board_frame_and_partition(
-            "PYNQ-Z1 SDR P2-VNA-TX | AD9708 + 50R BRIDGE + AD9226 FULL-DUPLEX VNA (160x100 mm)",
-            left_label="ANALOG / 50 MHz TX LPF & 50R BRIDGE",
-            right_label="DIGITAL / AD9708, AD9226 & ZYNQ VNA",
-        )
-        n_gnd_vias = rf.finish_with_gnd_pour_and_stitching()
-
-    verify_board_strict(sp, pp)
+    pp.write_bytes(pure_pcb)
+    verify_board_strict(sp, pp, fr4_origin=(ox, oy))
     export_outputs_local(
         sch_path=sp,
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p2-vna-tx-schematic.png",
         board_png_specs=[(IMG_DIR / "pynq-sdr-p2-vna-wiring.png", None)],
-        render_3d_specs=[{"out_png": IMG_DIR / "pynq-sdr-p2-vna-3d.png", "rotate": "-32,0,24", "zoom": 1.0}],
     )
-    return {"name": stem, "size_mm": (160, 100), "gnd_vias": n_gnd_vias}
+    return {"name": stem, "board": board_code, "size_mm": (120, 80), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
 
-# ---------------------------------------------------------------------------
-# 4. `p2-uhf-4ghz` — 0.4-4.4 GHz Microwave Downconverter & Bandpass-Undersampling Front-End
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 4. `p2-uhf-4ghz` — 0.4-4.4 GHz Downconverter on `SKV173` (`80x120 mm`)
+# ===========================================================================
 
 
-def build_p2_uhf_4ghz() -> Dict[str, object]:
-    proj_dir = THIS_DIR / "p2-uhf-4ghz"
+def build_p2_uhf_4ghz() -> Dict:
     stem = "p2-uhf-4ghz"
     docs_base = "pynq-sdr-p2-uhf-4ghz"
-    x1, y1, x2, y2 = 25.0, 25.0, 195.0, 125.0  # 170 x 100 mm
+    board_code = "SKV173"
+    spec = plib.PERF_SPECS[board_code]
+    ox, oy = spec["origin"]
 
-    with open_project_pair(
-        proj_dir=proj_dir,
-        stem=stem,
-        custom_sym_libs=CUSTOM_SYMS,
-        custom_fp_libs=CUSTOM_FPS,
-        title="PYNQ-Z1 SDR Part 2 (Stage 2) — 0.4-4.4 GHz UHF/SHF Downconverter & 78 MHz IF Receiver",
-        comment1="SPF5189Z LNA + ADF4351 4.4GHz PLL + ADE-25MH Mixer + 78MHz SAW BPF + AD9226 65MSPS",
-    ) as (kicad, sch, brd, sp, pp):
-        # --- Schematic ---
-        sch.section_box(g(4.5), g(3.8), g(64.5), g(35), "0.4-4.4 GHz LNA, ADE-25MH MIXER & 78 MHz IF BPF")
-        sch.section_box(g(4.5), g(37), g(64.5), g(66), "ADF4351 4.4 GHz LO SYNTHESIZER & LT3042 LDO")
-        sch.section_box(g(66), g(3.8), g(112), g(66), "AD9226 BANDPASS SAMPLING, Si5351A & ZYNQ CTRL")
+    def hole(c: int, r: int) -> Tuple[float, float]:
+        return (round(ox + (c - 1) * plib.PITCH, 4), round(oy + (r - 1) * plib.PITCH, 4))
 
-        # H1: Machined Aluminum RF Shield Fence (`PYNQSDR:Mechanical_Sync` -> `PYNQSDR:RF_Shield_Fence_V36`)
-        sch.place("PYNQSDR:Mechanical_Sync", "H1", "RF_SHIELD", g(8), g(10), SSO.SSO_0, footprint="PYNQSDR:RF_Shield_Fence_V36", hide_ref=True, hide_val=True, exclude_bom=True)
+    bench_fp = plib.make_bench_3d_fp(
+        "p2_uhf_4ghz",
+        board_code,
+        [
+            (hole(42, 5), "j4_pwr", 1, W_RED, 16.0),
+            (hole(42, 6), "pmod_jb", 1, W_BLU, 18.0),
+            (hole(42, 7), "pmod_ja", 1, W_CYN, 19.5),
+            (hole(42, 8), "pmod_ja", 2, W_ORG, 17.0),
+            (hole(42, 9), "pmod_ja", 3, W_YEL, 16.0),
+            (hole(42, 10), "pmod_ja", 4, W_GRN, 15.0),
+            (hole(42, 11), "pmod_jb", 3, W_BLK, 13.5),
+            (hole(42, 17), "ck_low", 1, W_YEL, 18.5),
+            (hole(42, 18), "ck_low", 2, W_BLU, 17.5),
+            (hole(42, 19), "ck_low", 3, W_ORG, 16.5),
+            (hole(42, 20), "ck_low", 4, W_GRN, 15.5),
+            (hole(42, 21), "ck_high", 2, W_PUR, 16.5),
+            (hole(42, 22), "ck_high", 3, W_PUR, 15.5),
+            (hole(42, 23), "ck_high", 4, W_BLK, 13.5),
+        ],
+    )
 
-        # RF Input: AE1 + J1 + C1 (100pF DC block) -> U2 (SPF5189Z_LNA)
-        sch.place("Device:Antenna", "AE1", "UHF_SHF", g(8), g(19), SSO.SSO_0, exclude_board=True, ref_off=(-2.8, -2.0), val_off=(-2.8, -4.5))
-        sch.place("PYNQSDR:SMA_50R", "J1", "RFIN_4G4", g(11), g(22), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.2))
-        sch.wire_ortho(sch.pin("AE1", "1"), sch.pin("J1", "1"), hv_first=False)
-        g_j1 = sch.power("GND", g(14), g(26), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J1", "2"), g_j1)
+    proj_dir = THIS_DIR / "p2-uhf-4ghz"
+    with open_project_pair(proj_dir, stem, CUSTOM_SYMS, CUSTOM_FPS, min_clearance_mm=0.20, min_track_width_mm=0.20) as (
+        _kicad,
+        sch,
+        brd,
+        sp,
+        pp,
+    ):
+        sch.section_box(10, 12, 223, 184, "Макетна плата FR4 SKV173 (80x120 мм, 42x30): МШП SPF5189Z, змішувач ADE-25MH, ADF4351, ПФ 78 МГц та AD9226")
+        sch.section_box(227, 28, 288, 158, "Штатна плата Digilent PYNQ-Z1")
 
-        sch.place("Device:C", "C1", "100pF", g(16.5), g(21), SSO.SSO_90, footprint="PYNQSDR:C_0805_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire(sch.pin("J1", "1"), sch.pin("C1", "1"))
+        # --- UHF LNA (`SPF5189Z` on `SKV484`) -> Mixer (`ADE-25MH` on `NPN476`) -> 78 MHz BPF -> Balun -> AD9226 ---
+        j1 = sch.place("PYNQSDR:SMA_50R", "J1", "RFIN_0.4-4.4G", g(20.32), g(50.80), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j1["2"], "R", 2.54)
+        c1 = sch.place("Device:C", "C1", "47pF_C0G", g(35.56), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
+        u2 = sch.place("PYNQSDR:SPF5189Z_SKV484", "U2", "SPF5189Z_SKV484", g(50.80), g(50.80), footprint="PYNQSDR:Adapter_SKV484_SPF5189Z", ref_off=(0, -10.5), val_off=(2.8, 9.8), val_align="L")
 
-        # U2 SPF5189Z_LNA at (g(23), g(22)): 1=RFIN(g(19),g(21)), 2=GND(g(23),g(26)), 3=RFOUT(g(27),g(21))
-        sch.place("PYNQSDR:SPF5189Z_LNA", "U2", "SPF5189Z", g(23), g(22), SSO.SSO_0, footprint="PYNQSDR:SOT89_SPF5189Z", ref_off=(-3.5, -7.8), val_off=(0, 9.6), ref_align="C", val_align="C")
-        sch.wire(sch.pin("C1", "2"), sch.pin("U2", "1"))
-        g_u2 = sch.power("GND", g(23), g(29), SSO.SSO_0)
-        sch.wire(sch.pin("U2", "2"), g_u2)
+        # Bias-tee for SPF5189Z (`L1 100nH` + `R1 12R` + `C2 100nF` to `+5V_ANA`)
+        l1 = sch.place("Device:L", "L1", "100nH", g(63.50), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:L_Axial_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
+        r1 = sch.place("Device:R", "R1", "12R", g(48.26), g(22.86), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.6), val_off=(0, 3.6))
+        c2 = sch.place("Device:C", "C2", "100nF", g(73.66), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
+        c3 = sch.place("Device:C", "C3", "47pF_C0G", g(68.58), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
 
-        # Bias-Tee on U2.3: +5VA -> R1 (22R) -> VBIAS_LNA (decoupled by C2 100pF, C3 100nF, C4 10uF) -> L1 (100nH) -> U2.3
-        p5va_lna = sch.power("+5VA", g(28), g(8), SSO.SSO_0)
-        sch.place("Device:R", "R1", "22R", g(28), g(10.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        sch.place("Device:L", "L1", "100nH", g(28), g(16.5), SSO.SSO_0, footprint="PYNQSDR:L_1008_RF", ref_off=(2.4, -1.0), val_off=(2.4, 1.2))
-        sch.wire(p5va_lna, sch.pin("R1", "1"))
-        sch.wire(sch.pin("R1", "2"), sch.pin("L1", "1"))
-        sch.wire_mm(g(28), sch.pin("L1", "2").y / 1e6, g(28), g(21))
+        u3 = sch.place("PYNQSDR:ADE25MH_NPN476", "U3", "ADE-25MH_NPN476", g(88.90), g(50.80), footprint="PYNQSDR:Adapter_NPN476_ADE25MH", ref_off=(0, -13.2), val_off=(0, -9.8))
+        fl1 = sch.place("PYNQSDR:BPF_78MHz_Can", "FL1", "BPF_78MHz_3P", g(114.30), g(50.80), footprint="PYNQSDR:BPF_78MHz_Can_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
+        t1 = sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(142.24), g(50.80), footprint="PYNQSDR:Balun_FT37_43_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
+        u5 = sch.place("PYNQSDR:AD9226_Module", "U5", "AD9226_65MSPS", g(179.07), g(53.34), footprint="PYNQSDR:Module_AD9226_9Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
+        r9 = sch.place("Device:R", "R9", "33R", g(154.94), g(68.58), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.4), val_off=(0, 3.4))
 
-        for ref, val, fp, ix in (
-            ("C2", "100pF", "PYNQSDR:C_0805_RF", 14),
-            ("C3", "100nF", "PYNQSDR:C_0805_RF", 19),
-            ("C4", "10uF", "PYNQSDR:C_1210_Bulk", 24),
+        sch.wire_ortho(j1["1"], c1["1"])
+        sch.wire_ortho(c1["2"], u2["1"])
+        stub_gnd(sch, u2["2"], "D", 2.54)
+        sch.wire_ortho(u2["3"], c3["1"])
+        sch.wire_ortho(l1["2"], v2n(l1["2"].x, u2["3"].y))
+        sch.junction(v2n(l1["2"].x, u2["3"].y))
+        sch.wire_ortho(r1["2"], l1["1"], hv_first=True)
+        stub_label(sch, r1["1"], "+5V_ANA", "L", 5.08)
+        sch.wire_ortho(c2["1"], l1["1"], hv_first=False)
+        sch.junction(l1["1"])
+        stub_gnd(sch, c2["2"], "D", 2.54)
+
+        sch.wire_ortho(c3["2"], u3["1"])
+        stub_gnd(sch, u3["4"], "D", 2.54)
+        sch.wire_ortho(u3["3"], fl1["1"])
+        stub_gnd(sch, fl1["2"], "D", 2.54)
+        stub_gnd(sch, fl1["4"], "D", 2.54)
+        sch.wire_ortho(fl1["3"], t1["1"])
+        stub_gnd(sch, t1["2"], "D", 2.54)
+        stub_gnd(sch, t1["3"], "D", 2.54)
+        sch.wire_ortho(t1["4"], u5["3"])
+
+        stub_label(sch, u5["1"], "+5V_ANA", "L", 5.08)
+        stub_label(sch, u5["2"], "+3V3", "L", 5.08)
+        sch.wire_mm(r9["2"].x / 1e6, r9["2"].y / 1e6, 161.29, r9["2"].y / 1e6)
+        sch.wire_mm(161.29, r9["2"].y / 1e6, 161.29, u5["4"].y / 1e6)
+        sch.wire_mm(161.29, u5["4"].y / 1e6, u5["4"].x / 1e6, u5["4"].y / 1e6)
+        stub_label(sch, r9["1"], "JA6_ADC_CLK", "L", 3.81)
+        stub_gnd(sch, u5["5"], "D", 2.54)
+        stub_label(sch, u5["6"], "JB_D7_0", "R", 5.08)
+        stub_label(sch, u5["7"], "JA_D11_8", "R", 5.08)
+        stub_label(sch, u5["8"], "JA7_OTR", "R", 5.08)
+        stub_gnd(sch, u5["9"], "R", 2.54)
+
+        # --- ADF4351 PLL Synthesizer + 200R SPI Damping + 3 dB LO Pi-Pad (`y = 93..115`) ---
+        r5 = sch.place("Device:R", "R5", "200R", g(35.56), g(93.98), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        r6 = sch.place("Device:R", "R6", "200R", g(35.56), g(104.14), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        r7 = sch.place("Device:R", "R7", "200R", g(35.56), g(114.30), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        u4 = sch.place("PYNQSDR:ADF4351_Module", "U4", "ADF4351_PLL", g(68.58), g(101.60), footprint="PYNQSDR:Module_ADF4351_7Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
+        c8 = sch.place("Device:C", "C8", "100nF", g(40.64), g(77.47), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
+
+        c4 = sch.place("Device:C", "C4", "47pF_C0G", g(93.98), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(0, -3.8), val_off=(0, 3.8))
+        r2 = sch.place("Device:R", "R2", "300R", g(106.68), g(107.95), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-4.4, -1.8), val_off=(-4.4, 1.8))
+        r3 = sch.place("Device:R", "R3", "18R", g(119.38), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(0, -3.8), val_off=(0, 3.8))
+        r4 = sch.place("Device:R", "R4", "300R", g(132.08), g(107.95), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
+
+        stub_label(sch, u4["1"], "+3V3", "L", 5.08)
+        stub_label(sch, c8["1"], "+3V3", "L", 5.08)
+        stub_gnd(sch, c8["2"], "D", 2.54)
+        stub_label(sch, r5["1"], "CK_SPI_CLK", "L", 5.08)
+        stub_label(sch, r6["1"], "CK_SPI_DAT", "L", 5.08)
+        stub_label(sch, r7["1"], "CK_SPI_LE", "L", 5.08)
+        sch.wire(r5["2"], v2(48.26, r5["2"].y / 1e6))
+        sch.wire(v2(48.26, r5["2"].y / 1e6), v2(48.26, u4["2"].y / 1e6))
+        sch.wire(v2(48.26, u4["2"].y / 1e6), u4["2"])
+        sch.wire(r6["2"], v2(48.26, r6["2"].y / 1e6))
+        sch.wire(v2(48.26, r6["2"].y / 1e6), v2(48.26, u4["3"].y / 1e6))
+        sch.wire(v2(48.26, u4["3"].y / 1e6), u4["3"])
+        sch.wire(r7["2"], v2(50.80, r7["2"].y / 1e6))
+        sch.wire(v2(50.80, r7["2"].y / 1e6), v2(50.80, u4["4"].y / 1e6))
+        sch.wire(v2(50.80, u4["4"].y / 1e6), u4["4"])
+        stub_gnd(sch, u4["5"], "D", 2.54)
+        stub_label(sch, u4["7"], "CK_MUX_LD", "R", 2.54)
+
+        sch.wire_ortho(u4["6"], c4["1"])
+        sch.wire(c4["2"], r3["1"])
+        sch.wire_ortho(r2["1"], v2n(r2["1"].x, c4["2"].y))
+        sch.junction(v2n(r2["1"].x, c4["2"].y))
+        stub_gnd(sch, r2["2"], "D", 2.54)
+
+        sch.wire_mm(r3["2"].x / 1e6, r3["2"].y / 1e6, 132.08, r3["2"].y / 1e6)
+        sch.wire_ortho(r4["1"], v2n(r4["1"].x, r3["2"].y))
+        sch.junction(v2n(r4["1"].x, r3["2"].y))
+        stub_gnd(sch, r4["2"], "D", 2.54)
+        # Connect 3 dB LO Pi-pad output up to `ADE25MH.LO` (`u3["2"]`)
+        sch.wire_mm(132.08, r3["2"].y / 1e6, 132.08, 76.20)
+        sch.wire_mm(132.08, 76.20, 74.93, 76.20)
+        sch.wire_ortho(v2(74.93, 76.20), u3["2"], hv_first=False)
+
+        # --- LT3042 Low-Noise +5V Analog LDO + Si5351A (`y = 144..167`) ---
+        j2 = sch.place("PYNQSDR:Term_KF301_2P", "J2", "+5V_EXT", g(20.32), g(142.24), footprint="PYNQSDR:KF301_2Pin_V", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j2["2"], "D", 2.54)
+        fb1 = sch.place("Device:FerriteBead", "FB1", "600R@100M", g(40.64), g(139.70), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.2))
+        c5 = sch.place("Device:C_Polarized", "C5", "10uF", g(50.80), g(149.86), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(-4.8, -1.8), val_off=(-4.8, 1.8))
+        u7 = sch.place("PYNQSDR:LT3042_NPN476", "U7", "LT3042_NPN476", g(73.66), g(144.78), footprint="PYNQSDR:Adapter_NPN476_LT3042", ref_off=(0, -10.5), val_off=(0, 10.5))
+        r8 = sch.place("Device:R", "R8", "49.9k_0.1%", g(60.96), g(167.64), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(-4.8, -1.8), val_off=(-4.8, 1.8))
+        c6 = sch.place("Device:C", "C6", "470nF_X7R", g(76.20), g(167.64), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+        c7 = sch.place("Device:C_Polarized", "C7", "10uF", g(93.98), g(149.86), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+
+        sch.wire_ortho(j2["1"], fb1["1"])
+        sch.wire_ortho(fb1["2"], u7["1"])
+        sch.wire_ortho(u7["2"], v2n(u7["1"].x - 2540000, u7["1"].y))
+        sch.junction(v2n(u7["1"].x - 2540000, u7["1"].y))
+        sch.wire_ortho(c5["1"], v2n(c5["1"].x, fb1["2"].y))
+        sch.junction(v2n(c5["1"].x, fb1["2"].y))
+        stub_gnd(sch, c5["2"], "D", 2.54)
+        p_f5 = sch.pwr_flag(fb1["2"].x / 1e6, fb1["2"].y / 1e6 - 5.08)
+        sch.wire(p_f5, fb1["2"])
+        sch.junction(fb1["2"])
+
+        y_set = r8["1"].y - 5080000
+        sch.wire(u7["3"], v2n(u7["3"].x, y_set))
+        sch.wire(v2n(r8["1"].x, y_set), v2n(c6["1"].x, y_set))
+        sch.junction(v2n(u7["3"].x, y_set))
+        sch.wire(r8["1"], v2n(r8["1"].x, y_set))
+        sch.wire(c6["1"], v2n(c6["1"].x, y_set))
+        stub_gnd(sch, r8["2"], "D", 2.54)
+        stub_gnd(sch, c6["2"], "D", 2.54)
+        stub_gnd(sch, u7["5"], "R", 2.54)
+
+        sch.wire_mm(u7["4"].x / 1e6, u7["4"].y / 1e6, 106.68, u7["4"].y / 1e6)
+        sch.label_mm("+5V_ANA", 106.68, u7["4"].y / 1e6, angle_deg=0.0, size_mm=1.05)
+        sch.wire_ortho(c7["1"], v2n(c7["1"].x, u7["4"].y))
+        sch.junction(v2n(c7["1"].x, u7["4"].y))
+        stub_gnd(sch, c7["2"], "D", 2.54)
+
+        u6 = sch.place("PYNQSDR:Si5351A_Breakout", "U6", "Si5351A_211001", g(152.40), g(147.32), footprint="PYNQSDR:Module_Si5351A_5Pin", ref_off=(0, -13.0), val_off=(0, 13.0))
+        c9 = sch.place("Device:C", "C9", "100nF", g(124.46), g(157.48), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
+        r10 = sch.place("Device:R", "R10", "33R", g(175.26), g(144.78), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
+
+        stub_label(sch, u6["1"], "+3V3", "L", 5.08)
+        stub_label(sch, u6["2"], "CK_SCL", "L", 5.08)
+        stub_label(sch, u6["3"], "CK_SDA", "L", 5.08)
+        stub_gnd(sch, u6["4"], "L", 2.54)
+        sch.wire_ortho(u6["5"], r10["1"])
+        stub_label(sch, r10["2"], "JA4_MRCC", "R", 5.08)
+        stub_label(sch, c9["1"], "+3V3", "L", 5.08)
+        stub_gnd(sch, c9["2"], "D", 2.54)
+
+        # --- Dual Right-Edge PLS Headers `J3, J4` <-> Standalone `Digilent PYNQ-Z1` (`U1`) ---
+        j3 = sch.place("PYNQSDR:Header_PLS_7_L", "J3", "PLS_1x07_ADC", g(210.82), g(83.82), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
+        j4 = sch.place("PYNQSDR:Header_PLS_7_L", "J4", "PLS_1x07_PLL", g(210.82), g(132.08), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
+        u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_UHF", "U1", "Digilent_PYNQ-Z1", g(261.62), g(93.98), exclude_board=True, ref_off=(0, -21.5), val_off=(0, 21.5))
+
+        for pnum, nname in (("1", "+3V3"), ("2", "JB_D7_0"), ("3", "JA_D11_8"), ("4", "JA7_OTR"), ("5", "JA6_ADC_CLK"), ("6", "JA4_MRCC")):
+            stub_label(sch, j3[pnum], nname, "L", 5.08, with_pwr_flag=(pnum == "1"))
+            stub_label(sch, u1[pnum], nname, "L", 5.08)
+        stub_gnd(sch, j3["7"], "L", 5.08, with_pwr_flag=True)
+
+        for jp, up, nname in (
+            ("1", "7", "CK_SPI_CLK"),
+            ("2", "8", "CK_SPI_DAT"),
+            ("3", "9", "CK_SPI_LE"),
+            ("4", "10", "CK_MUX_LD"),
+            ("5", "11", "CK_SCL"),
         ):
-            sch.place("Device:C", ref, val, g(ix), g(14.5), SSO.SSO_0, footprint=fp, ref_off=(2.0, -1.0), val_off=(2.0, 1.2))
-            gp = sch.power("GND", g(ix), g(17), SSO.SSO_0)
-            sch.wire(sch.pin(ref, "2"), gp)
-        sch.wire_mm(g(14), g(13), g(28), g(13))
-        sch.junction_mm(g(28), g(13))
-        for ix in (19, 24):
-            sch.junction_mm(g(ix), g(13))
-
-        # C5 (100pF DC block) -> U3 (ADE_25MH_Mixer) at (g(39), g(23)):
-        # 1=RF(g(34),g(21)), 2=LO(g(34),g(25)), 3=GND(g(39),g(27)), 4=IF(g(44),g(22))
-        sch.place("Device:C", "C5", "100pF", g(31.5), g(21), SSO.SSO_90, footprint="PYNQSDR:C_0805_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire(sch.pin("U2", "3"), sch.pin("C5", "1"))
-        sch.junction_mm(g(28), g(21))
-
-        sch.place("PYNQSDR:ADE_25MH_Mixer", "U3", "ADE-25MH", g(39), g(23), SSO.SSO_0, footprint="PYNQSDR:ADE_25MH_SMD4", ref_off=(0, -9.2), val_off=(0, -11.4))
-        sch.wire(sch.pin("C5", "2"), sch.pin("U3", "1"))
-        g_u3 = sch.power("GND", g(39), g(29), SSO.SSO_0)
-        sch.wire(sch.pin("U3", "3"), g_u3)
-
-        # Diplexer HF termination (C13 15pF + R5 49.9R to GND) + FL1 (BPF_78MHz_SAW) at (g(53), g(23)) -> T1 Balun at (g(62), g(23))
-        sch.place("Device:C", "C13", "15pF", g(46), g(25.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.0, -0.8), val_off=(2.0, 1.2))
-        sch.place("Device:R", "R5", "49.9R", g(46), g(30.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.0, -0.8), val_off=(2.0, 1.2))
-        g_r5 = sch.power("GND", g(46), g(34), SSO.SSO_0)
-        sch.wire(sch.pin("C13", "2"), sch.pin("R5", "1"))
-        sch.wire(sch.pin("R5", "2"), g_r5)
-
-        sch.place("PYNQSDR:BPF_78MHz_SAW", "FL1", "BPF_78MHz", g(53), g(23), SSO.SSO_0, footprint="PYNQSDR:BPF_78MHz_Shielded", ref_off=(0, -9.2), val_off=(0, -11.4))
-        sch.wire(sch.pin("U3", "4"), sch.pin("FL1", "1"))
-        sch.wire_mm(g(46), g(22), g(46), sch.pin("C13", "1").y / 1e6)
-        sch.junction_mm(g(46), g(22))
-        g_fl1 = sch.power("GND", g(53), g(29), SSO.SSO_0)
-        sch.wire(sch.pin("FL1", "2"), g_fl1)
-
-        sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_IF", g(61), g(23), SSO.SSO_0, footprint="PYNQSDR:Balun_FT37_43_SMD", ref_off=(0, -7.2), val_off=(0, 7.2))
-        sch.wire(sch.pin("FL1", "3"), sch.pin("T1", "1"))
-        g_t1p = sch.power("GND", g(57), g(27), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "2"), g_t1p)
-        g_t1s = sch.power("GND", g(65), g(27), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "3"), g_t1s)
-
-        # ADF4351 4.4 GHz Fractional-N PLL LO (U4 at (g(17), g(49))) + 3 dB Pi-Attenuator (R2=301R, R3=17.8R, R4=301R) -> U3.2 LO
-        # U4 pins: 1=VDD_3V3(g(11),g(45)), 2=CLK(g(11),g(47)), 3=DATA(g(11),g(49)), 4=LE(g(11),g(51)),
-        #          5=GND(g(11),g(53)), 6=RFOUT_A(g(23),g(47)), 7=MUX_LD(g(23),g(51))
-        sch.place("PYNQSDR:ADF4351_PLL", "U4", "ADF4351_4G4", g(17), g(49), SSO.SSO_0, footprint="PYNQSDR:ADF4351_PLL_Module", ref_off=(0, -14.8), val_off=(0, 14.8))
-        p3v3_u4 = sch.power("+3V3", g(8), g(42), SSO.SSO_0)
-        sch.place("Device:C", "C9", "100nF", g(6.5), g(57.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.2, -1.0), val_off=(2.2, 1.2))
-        p3v3_c9 = sch.power("+3V3", g(6.5), g(54), SSO.SSO_0)
-        g_c9 = sch.power("GND", g(6.5), g(61), SSO.SSO_0)
-        sch.wire(p3v3_c9, sch.pin("C9", "1"))
-        sch.wire(sch.pin("C9", "2"), g_c9)
-        sch.wire_ortho(p3v3_u4, sch.pin("U4", "1"), hv_first=False)
-
-        for pin_n, lbl, iy in (("2", "ADF_CLK", 47), ("3", "ADF_DATA", 49), ("4", "ADF_LE", 51)):
-            sch.wire_mm(g(7), g(iy), sch.pin("U4", pin_n).x / 1e6, g(iy))
-            sch.label_mm(lbl, g(7), g(iy))
-        g_u4 = sch.power("GND", g(11), g(56), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U4", "5"), g_u4)
-        sch.wire_mm(sch.pin("U4", "7").x / 1e6, g(51), g(25), g(51))
-        sch.label_mm("ADF_MUX", g(25), g(51), size_mm=1.05)
-
-        # LO DC block C12 (100pF) + 3 dB 50R Pi-Attenuator (R2 301R, R3 17.8R, R4 301R) -> U3.2 LO
-        sch.place("Device:C", "C12", "100pF", g(25.5), g(47), SSO.SSO_90, footprint="PYNQSDR:C_0805_RF", ref_off=(0, -3.4), val_off=(0, 3.2))
-        sch.wire(sch.pin("U4", "6"), sch.pin("C12", "1"))
-        sch.place("Device:R", "R2", "301R", g(30), g(50.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(1.9, -0.8), val_off=(1.9, 1.2))
-        sch.place("Device:R", "R3", "17.8R", g(33.5), g(47), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.place("Device:R", "R4", "301R", g(37), g(50.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(1.9, -0.8), val_off=(1.9, 1.2))
-        g_r2 = sch.power("GND", g(30), g(54), SSO.SSO_0)
-        g_r4 = sch.power("GND", g(37), g(54), SSO.SSO_0)
-        sch.wire(sch.pin("R2", "2"), g_r2)
-        sch.wire(sch.pin("R4", "2"), g_r4)
-        sch.wire(sch.pin("C12", "2"), sch.pin("R3", "1"))
-        sch.wire_mm(g(30), g(47), g(30), sch.pin("R2", "1").y / 1e6)
-        sch.junction_mm(g(30), g(47))
-        sch.wire_chain_mm([(sch.pin("R3", "2").x / 1e6, g(47)), (g(37), g(47)), (g(37), g(33)), (g(32), g(33)), (g(32), g(25)), (sch.pin("U3", "2").x / 1e6, g(25))])
-        sch.wire_mm(g(37), g(47), g(37), sch.pin("R4", "1").y / 1e6)
-        sch.junction_mm(g(37), g(47))
-
-        # LT3042 Ultra-Low-Noise +5VA RF/ADC LDO (U7 at (g(51), g(51)))
-        p5v_in = sch.power("+5V", g(41), g(47), SSO.SSO_0)
-        sch.place("Device:L_Ferrite", "FB1", "600R@100M", g(43.5), g(49), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire_ortho(p5v_in, sch.pin("FB1", "1"), hv_first=False)
-        sch.place("Device:C", "C6", "100nF", g(46), g(54.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.3, -0.8), val_off=(-2.3, 1.2), ref_align="R", val_align="R")
-        g_c6 = sch.power("GND", g(46), g(58), SSO.SSO_0)
-        sch.wire(sch.pin("C6", "2"), g_c6)
-
-        sch.place("PYNQSDR:LT3042_LDO", "U7", "LT3042", g(52), g(51), SSO.SSO_0, footprint="PYNQSDR:MSOP10_LT3042", ref_off=(0, -9.8), val_off=(0, 9.8))
-        sch.wire(sch.pin("FB1", "2"), sch.pin("U7", "1"))
-        sch.wire_mm(g(46), g(49), g(46), sch.pin("C6", "1").y / 1e6)
-        sch.junction_mm(g(46), g(49))
-        sch.wire_chain_mm([(g(47), g(49)), (g(47), g(51)), (sch.pin("U7", "2").x / 1e6, g(51))])
-        sch.junction_mm(g(47), g(49))
-        pf_vin = sch.pwr_flag(g(47), g(47), SSO.SSO_0)
-        sch.wire_mm(g(47), g(47), g(47), g(49))
-
-        sch.place("Device:R", "R10", "49.9k", g(48), g(57.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.4, -0.8), val_off=(2.4, 1.2))
-        sch.wire(sch.pin("U7", "3"), sch.pin("R10", "1"))
-        g_r10 = sch.power("GND", g(48), g(61), SSO.SSO_0)
-        sch.wire(sch.pin("R10", "2"), g_r10)
-        g_u7 = sch.power("GND", g(56), g(58), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U7", "5"), g_u7)
-
-        p5va_out = sch.power("+5VA", g(61), g(46), SSO.SSO_0)
-        sch.place("Device:C", "C7", "10uF", g(59), g(52.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(-2.3, -1.0), val_off=(-2.3, 1.2), ref_align="R", val_align="R")
-        sch.place("Device:C", "C8", "100nF", g(61), g(52.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.2, -1.0), val_off=(2.2, 1.2), ref_align="L", val_align="L")
-        g_c7 = sch.power("GND", g(59), g(56), SSO.SSO_0)
-        g_c8 = sch.power("GND", g(61), g(56), SSO.SSO_0)
-        sch.wire(sch.pin("C7", "2"), g_c7)
-        sch.wire(sch.pin("C8", "2"), g_c8)
-        sch.wire_mm(sch.pin("U7", "4").x / 1e6, g(49), g(61), g(49))
-        sch.wire_mm(g(59), g(49), g(59), sch.pin("C7", "1").y / 1e6)
-        sch.junction_mm(g(59), g(49))
-        sch.wire_mm(g(61), g(46), g(61), sch.pin("C8", "1").y / 1e6)
-        sch.junction_mm(g(61), g(49))
-
-        # U5: AD9226_65MSPS at (g(77), g(23)) -> 3=RFIN_50R at (g(71), g(22))! Matches T1.4 SEC+ at (g(65), g(22))!
-        sch.place("PYNQSDR:AD9226_65MSPS", "U5", "AD9226_65MSPS", g(77), g(23), SSO.SSO_0, footprint="PYNQSDR:AD9226_Module_9Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.place("Device:R", "R9", "49.9R", g(68), g(25.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.3, -0.8), val_off=(2.3, 1.2))
-        g_r9 = sch.power("GND", g(68), g(29), SSO.SSO_0)
-        sch.wire(sch.pin("R9", "2"), g_r9)
-        sch.wire(sch.pin("T1", "4"), sch.pin("U5", "3"))
-        sch.wire_mm(g(68), g(22), g(68), sch.pin("R9", "1").y / 1e6)
-        sch.junction_mm(g(68), g(22))
-
-        p5va_u5 = sch.power("+5VA", g(68), g(15), SSO.SSO_0)
-        sch.wire_ortho(p5va_u5, sch.pin("U5", "1"), hv_first=False)
-        p3v3_u5 = sch.power("+3V3", g(70), g(19), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u5, sch.pin("U5", "2"), hv_first=False)
-        sch.place("Device:C", "C10", "100nF", g(80), g(36.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.3, -0.8), val_off=(2.3, 1.2))
-        p3v3_c10 = sch.power("+3V3", g(80), g(33.5), SSO.SSO_0)
-        g_c10 = sch.power("GND", g(80), g(39.5), SSO.SSO_0)
-        sch.wire(p3v3_c10, sch.pin("C10", "1"))
-        sch.wire(sch.pin("C10", "2"), g_c10)
-
-        g_u5a = sch.power("GND", g(70), g(31), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U5", "5"), g_u5a)
-        g_u5d = sch.power("GND", g(84), g(31), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U5", "9"), g_u5d)
-        sch.nc(sch.pin("U5", "7"))
-        sch.nc(sch.pin("U5", "8"))
-
-        # U6: Si5351A_CLK at (g(77), g(52)) -> 65 MHz Bandpass-Sampling Clock
-        sch.place("PYNQSDR:Si5351A_CLK", "U6", "Si5351A_65MHz", g(77), g(52), SSO.SSO_0, footprint="PYNQSDR:Si5351A_Module_5Pin", ref_off=(0, -12.2), val_off=(0, 12.2))
-        sch.place("Device:C", "C11", "100nF", g(67.5), g(56.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.2, -0.8), val_off=(2.2, 1.2))
-        g_c11 = sch.power("GND", g(67.5), g(60.0), SSO.SSO_0)
-        sch.wire(sch.pin("C11", "2"), g_c11)
-        sch.wire_mm(g(67.5), g(41), g(67.5), sch.pin("C11", "1").y / 1e6)
-        sch.wire_mm(g(67.5), g(49), sch.pin("U6", "1").x / 1e6, g(49))
-        sch.junction_mm(g(67.5), g(49))
-
-        p3v3_pu = sch.power("+3V3", g(69.5), g(41), SSO.SSO_0)
-        sch.wire_mm(g(67.5), g(41), g(69.5), g(41))
-        sch.place("Device:R", "R7", "4.7k", g(69.5), g(44.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-1.6, -0.8), val_off=(-1.6, 1.2), ref_align="R", val_align="R")
-        sch.place("Device:R", "R8", "4.7k", g(71.5), g(44.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.3, -0.8), val_off=(2.3, 1.2))
-        sch.wire(p3v3_pu, sch.pin("R7", "1"))
-        sch.wire_ortho(p3v3_pu, sch.pin("R8", "1"), hv_first=True)
-        sch.junction_mm(g(69.5), g(41))
-        sch.wire_chain_mm([(g(69.5), sch.pin("R7", "2").y / 1e6), (g(69.5), g(51)), (sch.pin("U6", "2").x / 1e6, g(51))])
-        sch.wire_chain_mm([(g(71.5), sch.pin("R8", "2").y / 1e6), (g(71.5), g(53)), (sch.pin("U6", "3").x / 1e6, g(53))])
-        g_u6 = sch.power("GND", g(72), g(60.0), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U6", "4"), g_u6)
-
-        # U1: PYNQ_Z1_UHF_CTRL at (g(100), g(23)):
-        # 1=PMOD_D11_0(g(93),g(19)), 2=JA6_ADC_CLK(g(93),g(21)), 3=CK_SCK(g(93),g(24)), 4=CK_MOSI(g(93),g(25)),
-        # 5=CK_SS(g(93),g(26)), 6=CK_MISO(g(93),g(27)), 7=3V3_OUT(g(107),g(19)), 8=5V0_OUT(g(107),g(21)), 9=GND(g(107),g(27))
-        sch.place("PYNQSDR:PYNQ_Z1_UHF_CTRL", "U1", "PYNQ-Z1_UHF", g(100), g(23), SSO.SSO_0, footprint="PYNQSDR:PYNQ_Z1_Module_9Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.wire(sch.pin("U5", "6"), sch.pin("U1", "1"))
-
-        sch.place("Device:R", "R6", "33R", g(89.5), g(21), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire(sch.pin("R6", "2"), sch.pin("U1", "2"))
-        sch.wire_chain_mm([
-            (sch.pin("U6", "5").x / 1e6, g(51)),
-            (g(86), g(51)),
-            (g(86), g(21)),
-            (sch.pin("R6", "1").x / 1e6, g(21)),
-        ])
-        sch.wire_chain_mm([(g(86), g(39)), (g(69), g(39)), (g(69), g(25)), (sch.pin("U5", "4").x / 1e6, g(25))])
-        sch.junction_mm(g(86), g(39))
-
-        for pin_n, lbl, iy in (("3", "ADF_CLK", 24), ("4", "ADF_DATA", 25), ("5", "ADF_LE", 26), ("6", "ADF_MUX", 27)):
-            sch.wire_mm(g(88), g(iy), sch.pin("U1", pin_n).x / 1e6, g(iy))
-            sch.label_mm(lbl, g(88), g(iy), size_mm=1.05)
-
-        p3v3_u1 = sch.power("+3V3", g(109), g(16), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u1, sch.pin("U1", "7"), hv_first=False)
-        p5v_u1 = sch.power("+5V", g(110), g(18), SSO.SSO_0)
-        sch.wire_ortho(p5v_u1, sch.pin("U1", "8"), hv_first=False)
-        g_u1 = sch.power("GND", g(109), g(31), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U1", "9"), g_u1)
-        pf_gnd = sch.pwr_flag(g(109), g(30), SSO.SSO_0)
-        sch.wire_mm(g(109), g(30), g(109), g(31))
-        sch.junction_mm(g(109), g(30))
-
+            stub_label(sch, j4[jp], nname, "L", 5.08)
+            stub_label(sch, u1[up], nname, "L", 5.08)
+        stub_label(sch, j4["6"], "CK_SDA", "L", 5.08)
+        stub_label(sch, u1["12"], "CK_SDA", "L", 5.08)
+        stub_gnd(sch, j4["7"], "L", 2.54)
+        stub_gnd(sch, u1["13"], "L", 2.54)
         sch.finish()
 
-        # --- 2-Layer Microwave/IF RF PCB Layout (`170 x 100 mm`) ---
+        # --- FR4 Perfboard Layout (`SKV173`: `42 x 30` holes + Copper-Clad Shield Wall) ---
         brd.sync_from_schematic()
-        rf = RfPcbHelper(brd, x1, y1, x2, y2, x_part=112.0)
+        pf = PerfboardPcbHelper(brd, board_code)
 
-        # Machined RF Shield Fence H1 isolating UHF/Microwave LNA+Mixer strip from ADF4351 4.4 GHz PLL
-        brd.place_fp("H1", 45.0, 77.5, angle_deg=90.0, hide_ref=True)
+        pf.place_grid("J1", 1, 6, ref_dx=2.8, ref_dy=-4.8)
+        pf.place_grid("J2", 1, 25, ref_dx=2.8, ref_dy=-4.2)
+        pf.place_grid("J3", 42, 5, ref_dx=-2.4, ref_dy=-2.6)
+        pf.place_grid("J4", 42, 17, ref_dx=-2.4, ref_dy=-2.6)
 
-        # Left-edge SMA (dy=30 -> wait: use dy=35.0 -> y=60.0 so clear of 10mm ticks! Facing -X outward!)
-        brd.place_fp("J1", 25.0, 60.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
-        brd.place_fp("C1", 32.5, 60.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-2.8)
-        brd.place_fp("U2", 40.5, 60.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-3.6)
+        pf.place_grid("C1", 4, 6, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("U2", 8, 6, ref_dx=2.5, ref_dy=5.3, body_span=(-1, -2, 3, 2))
+        pf.place_grid("L1", 11, 2, ref_dx=-2.3, ref_dy=2.5)
+        pf.place_grid("R1", 13, 2, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C2", 14, 4, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("C3", 12, 8, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("U3", 16, 7, ref_dx=3.8, ref_dy=-2.9, body_span=(-1, -1, 4, 3))
 
-        # LNA Bias-Tee right above U2.3
-        brd.place_fp("L1", 43.0, 53.5, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("R1", 43.0, 46.5, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("C2", 38.0, 49.5, angle_deg=-90.0, ref_dx=-3.0, ref_dy=0.0)
-        brd.place_fp("C3", 33.5, 49.5, angle_deg=-90.0, ref_dx=-3.0, ref_dy=0.0)
-        brd.place_fp("C4", 49.5, 49.5, angle_deg=-90.0, ref_dx=3.6, ref_dy=0.0)
+        # Horizontal copper-clad FR4 shield wall (`cols 2..14` at `row 12`) isolating LNA/Mixer from ADF4351
+        wx, wy = pf.hole_xy(8, 12)
+        pf.reserve_holes(2, 12, 14, 12)
 
-        # Interstage DC block + ADE-25MH Mixer + Diplexer + 78 MHz Shielded IF BPF + FT37-43 Balun
-        brd.place_fp("C5", 49.0, 60.0, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("U3", 58.5, 62.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-4.8)
-        brd.place_fp("C13", 66.5, 67.5, angle_deg=-90.0, ref_dx=-3.8, ref_dy=0.0)
-        brd.place_fp("R5", 66.5, 73.5, angle_deg=-90.0, ref_dx=3.4, ref_dy=0.0)
-        brd.place_fp("FL1", 75.5, 62.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-4.8)
-        brd.place_fp("T1", 89.5, 64.54, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.6)
-        brd.place_fp("R9", 103.0, 67.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("R5", 3, 14, ref_dx=2.5, ref_dy=-2.05)
+        pf.place_grid("R6", 3, 16, ref_dx=2.5, ref_dy=-2.05)
+        pf.place_grid("R7", 3, 18, ref_dx=2.5, ref_dy=-2.05)
+        pf.place_grid("C8", 7, 14, ref_dx=0.0, ref_dy=-2.1)
+        pf.place_grid("U4", 9, 15, ref_dx=5.1, ref_dy=-3.3, body_span=(-1, -1, 5, 5))
 
-        # ADF4351 4.4 GHz PLL LO (bottom-left RF quadrant) + 3 dB Pi-Attenuator up to U3.2
-        brd.place_fp("U4", 45.0, 98.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-15.5)
-        brd.place_fp("C9", 31.5, 88.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=-3.6)
-        brd.place_fp("C12", 58.5, 94.19, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R2", 63.5, 89.0, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R3", 58.5, 84.0, angle_deg=90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("R4", 63.5, 79.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-2.8)
+        pf.place_grid("C4", 15, 16, ref_dx=-2.1, ref_dy=2.5)
+        pf.place_grid("R2", 17, 18, ref_dx=2.5, ref_dy=2.2)
+        pf.place_grid("R3", 16, 12, ref_dx=-2.1, ref_dy=3.8)
+        pf.place_grid("R4", 18, 12, ref_dx=2.5, ref_dy=-2.2)
 
-        # LT3042 Ultra-Low-Noise +5VA LDO (top-mid RF quadrant)
-        brd.place_fp("FB1", 62.0, 38.0, angle_deg=0.0, ref_dx=0.0, ref_dy=3.2)
-        brd.place_fp("C6", 67.5, 43.0, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("U7", 74.0, 40.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-5.2)
-        brd.place_fp("R10", 74.0, 47.5, angle_deg=0.0, ref_dx=0.0, ref_dy=4.2)
-        brd.place_fp("C7", 83.0, 43.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=5.2)
-        brd.place_fp("C8", 89.5, 43.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("FL1", 21, 6, ref_dx=5.1, ref_dy=-2.4, body_span=(0, 0, 4, 2))
+        pf.place_grid("T1", 27, 7, ref_dx=3.8, ref_dy=-3.8, body_span=(0, -1, 3, 3))
+        pf.place_grid("U5", 32, 4, ref_dx=6.3, ref_dy=-3.2, body_span=(-1, -1, 6, 8))
+        pf.place_grid("R9", 38, 13, ref_dx=2.5, ref_dy=-2.2)
 
-        # Digital / Mixed-Signal Half: AD9226 (U5), Si5351A (U6), PYNQ-Z1 UHF CTRL (U1)
-        brd.place_fp("U5", 125.0, 62.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-18.5)
-        brd.place_fp("C10", 106.5, 56.0, angle_deg=90.0, ref_dx=-3.6, ref_dy=0.0)
+        pf.place_grid("FB1", 3, 25, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C5", 5, 26, ref_dx=-3.4, ref_dy=2.5, body_span=(-1, 0, 1, 2))
+        pf.place_grid("U7", 8, 23, ref_dx=3.8, ref_dy=-2.9, body_span=(-1, -1, 4, 4))
+        pf.place_grid("R8", 7, 27, ref_dx=-2.3, ref_dy=2.5)
+        pf.place_grid("C6", 10, 27, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("C7", 13, 24, ref_dx=3.5, ref_dy=2.5, body_span=(-1, 0, 1, 2))
 
-        brd.place_fp("U6", 125.0, 98.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-11.2)
-        brd.place_fp("C11", 114.5, 92.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=-3.6)
-        brd.place_fp("R7", 114.5, 98.5, angle_deg=0.0, ref_dx=-4.2, ref_dy=0.0)
-        brd.place_fp("R8", 114.5, 103.5, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
-        brd.place_fp("R6", 137.0, 67.08, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
+        pf.place_grid("U6", 22, 23, ref_dx=3.8, ref_dy=-3.0, body_span=(-1, -1, 4, 4))
+        pf.place_grid("C9", 20, 23, ref_dx=-2.2, ref_dy=2.5)
+        pf.place_grid("R10", 27, 24, ref_dx=2.5, ref_dy=-2.2)
 
-        brd.place_fp("U1", 164.0, 72.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-
-        brd.commit_placements()
-
-        # 50-Ohm UHF/Microwave & 78 MHz IF Microstrip Chain (0.85 mm F.Cu, straight & minimal!)
-        rf.rf_pads("J1", "1", "C1", "1")
-        rf.rf_pads("C1", "2", "U2", "1")
-        rf.rf_pads("U2", "3", "C5", "1")
-        rf.rf_pads("C5", "2", "U3", "1")
-        rf.rf_pads("U3", "4", "FL1", "1")
-        rf.route_pads("C13", "1", "U3", "4", width_mm=0.55, mid_pts=[(66.5, 62.0)])
-        rf.route_pads("C13", "2", "R5", "1", width_mm=0.55)
-        rf.rf_pads("FL1", "3", "T1", "1")
-        # T1.4 (94.9, 62.0) passes cleanly around H1 top/bottom? Wait: H1 is at (98.5, 58.0) with y = 40..76 (board_only, no copper, 3D arch/wall)!
-        # Let's check H1 position: if we place H1 at (98.5, 86.0) between U4 ADF4351 PLL (`x=45, y=98`) and Digital U6 (`x=125, y=98`), OR place H1 at (98.5, 58.0) with T1 at x=87.0 and H1 at (68.0, 86.0) `angle_deg=90` (`x = 50..86, y = 86.0` — horizontal RF shield wall separating the `0.4-4.4 GHz` LNA/Mixer/BPF strip at `y = 60` from the `ADF4351` VCO/PLL synthesizer at `y = 98`!!)!
-        # WAIT A SECOND — THINK ABOUT THAT RF ENGINEERING!!
-        # Placing `H1` (`RF_Shield_Fence_V36`, 36 mm aluminum shield wall) HORIZONTALLY (`angle_deg = 90`) at `(52.0, 78.5)` (`x = 34..70, y = 78.5`) physically shields the sensitive `-110 dBm` `SPF5189Z` LNA + `ADE-25MH` Mixer (`y = 60`) from the `+5 dBm` `ADF4351` 4.4 GHz VCO/PLL (`y = 98`), with ONLY the 50-ohm LO trace passing cleanly at `x = 58.5` (or `x = 72.0` right past the shield end)!
-        # Let's move H1 to `(46.0, 78.5)` with `angle_deg = 90.0` (`x = 28.0..64.0`? Wait: R5 is at `66.5, 73.5`, R4 is at `63.5, 79.0` -> so at `(43.0, 78.5)`, H1 spans `x = 25.0..61.0`? Even better: `(45.0, 77.5)` spans `x = 27.0..63.0, y = 76.9..78.1`, 100% clear of every component body AND right between the LNA/Mixer strip and the ADF4351 PLL!). Let's update `H1` right below before `commit_placements`? No, let's adjust `H1` in a quick edit right after if needed, or even simpler: `T1.4` -> `U5.3` along `y = 62.0` is fine too, AND let's put `H1` at `(45.0, 77.5)` with `angle_deg = 90.0` right now!
-
-        rf.rf_pads("T1", "4", "U5", "3")
-        rf.route_pads("R9", "1", "T1", "4", width_mm=0.55, mid_pts=[(103.0, 62.0)])
-
-        # LO chain: U4.6 (54.0, 94.19) -> C12 -> R2/R3/R4 -> U3.2 (54.3, 64.0)
-        rf.rf_pads("U4", "6", "C12", "1")
-        rf.route_pads("C12", "2", "R3", "1", width_mm=0.65, mid_pts=[(59.55, 89.0), (58.5, 89.0)])
-        rf.route_pads("C12", "2", "R2", "1", width_mm=0.55, mid_pts=[(59.55, 89.0)])
-        rf.route_pads("R3", "2", "R4", "1", width_mm=0.55, mid_pts=[(58.5, 79.0)])
-        rf.rf_pads("R3", "2", "U3", "2", mid_pts=[(58.5, 72.0), (52.0, 72.0), (52.0, 64.0)])
-
-        # Bias-Tee on U2.3 (43.0, 60.0): L1.2 -> U2.3; L1.1 -> R1.2 -> C4.1 -> C2.1 -> C3.1
-        rf.route_pads("L1", "2", "U2", "3", width_mm=0.50)
-        rf.route_pads("R1", "2", "L1", "1", width_mm=0.50)
-        rf.route_pads("R1", "2", "C2", "1", width_mm=0.50, hv_first=True)
-        rf.route_pads("C2", "1", "C3", "1", width_mm=0.50)
-        rf.route_pads("R1", "2", "C4", "1", width_mm=0.50, hv_first=True)
-
-        # +5V rail: U1.8 (183.0, 72.0) -> outer top B.Cu lane (x=188.5, y=33.5) -> FB1.1 (60.7, 38.0)
-        rf.sig_via_route(
-            "U1", "8",
-            via1=(188.5, 72.0),
-            via2=(57.5, 38.0),
-            r2="FB1", p2="1",
-            b_mid=[(188.5, 33.5), (57.5, 33.5)],
-            width_mm=0.65,
+        pf.commit_and_index(extra_mechanicals=[("PYNQSDR:Shield_Wall_FR4_V", "H2", wx, wy, 90.0)])
+        pf.route_all_nets(
+            priority_clk_nets=["JA6_ADC_CLK", "JA4_MRCC", "CK_SPI_CLK"],
+            power_nets=["+5V_ANA", "+3V3"],
         )
-        rf.route_pads("FB1", "2", "U7", "1", width_mm=0.60, hv_first=True)
-        rf.route_pads("U7", "1", "U7", "2", width_mm=0.50, mid_pts=[(69.8, 38.0), (69.8, 40.0)])
-        rf.route_pads("C6", "1", "U7", "1", width_mm=0.50, mid_pts=[(67.5, 38.0)])
-        rf.route_pads("U7", "3", "R10", "1", width_mm=0.40, mid_pts=[(69.8, 42.0), (69.8, 47.5)])
+        n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 
-        # +5VA rail: U7.4 (76.6, 38.5) -> C7.1 -> C8.1 -> U5.1 (114.0, 51.84) & R1.1 (43.0, 45.45)
-        rf.route_pads("U7", "4", "C7", "1", width_mm=0.65, mid_pts=[(83.0, 38.5)])
-        rf.route_pads("C7", "1", "C8", "1", width_mm=0.65, mid_pts=[(83.0, 38.5), (89.5, 38.5)])
-        rf.route_pads("C8", "1", "U5", "1", width_mm=0.65, mid_pts=[(104.5, 41.95), (104.5, 51.84)])
-        rf.route_pads("U7", "4", "R1", "1", width_mm=0.60, mid_pts=[(76.6, 35.5), (43.0, 35.5)])
+        pure_pcb = pp.read_bytes()
+        brd.place_mechanical(bench_fp, "H99", ox, oy)
+        brd.board.save()
+        render_bench_3d_png(pp, IMG_DIR / "pynq-sdr-p2-uhf-3d.png", rotate="-34,0,22", zoom=0.34, pivot_cm="4.4,0,0")
 
-        # +3V3 rail: U1.7 (183.0, 61.84) -> inner top B.Cu lane -> U5.2, C10.1, U6.1, C11.1, R7.1, R8.1; outer bottom lane -> C9.1, U4.1
-        rf.sig_via_route(
-            "U1", "7",
-            via1=(186.0, 61.84),
-            via2=(110.5, 55.0),
-            r2="U5", p2="2",
-            b_mid=[(186.0, 36.0), (110.5, 36.0)],
-            width_mm=0.60,
-        )
-        rf.route_pads("C10", "1", "U5", "2", width_mm=0.55, mid_pts=[(110.5, 57.05), (110.5, 56.92)])
-        rf.sig_via_route(
-            "C10", "1",
-            via1=(106.5, 59.5),
-            via2=(109.5, 90.95),
-            r2="C11", p2="1",
-            b_mid=[(100.5, 59.5), (100.5, 90.95)],
-            width_mm=0.55,
-        )
-        rf.route_pads("C11", "1", "U6", "1", width_mm=0.50, mid_pts=[(117.0, 90.95), (117.0, 92.92)])
-        rf.route_pads("C11", "1", "R7", "1", width_mm=0.50, mid_pts=[(111.5, 90.95), (111.5, 98.5)])
-        rf.route_pads("R7", "1", "R8", "1", width_mm=0.50, mid_pts=[(111.5, 98.5), (111.5, 103.5)])
-        rf.route_pads("R7", "2", "U6", "2", width_mm=0.38, mid_pts=[(117.2, 98.5), (117.2, 95.46)])
-        rf.route_pads("R8", "2", "U6", "3", width_mm=0.38, mid_pts=[(118.0, 103.5), (118.0, 100.54)])
-        rf.sig_via_route(
-            "U1", "7",
-            via1=(190.8, 61.84),
-            via2=(28.0, 86.95),
-            r2="C9", p2="1",
-            b_mid=[(190.8, 117.8), (28.0, 117.8)],
-            width_mm=0.55,
-        )
-        rf.route_pads("C9", "1", "U4", "1", width_mm=0.55, hv_first=True)
-
-        # Digital & SPI buses:
-        # U5.6 -> U1.1; U6.5 -> R6.1 -> U5.4 & R6.2 -> U1.2; U1.3..6 <-> U4.2,3,4,7
-        rf.route_pads("U5", "6", "U1", "1", width_mm=0.45, mid_pts=[(140.5, 54.38), (140.5, 59.30)])
-        rf.route_pads("U6", "5", "R6", "1", width_mm=0.45, mid_pts=[(133.5, 98.0), (133.5, 67.08)])
-        rf.sig_via_route(
-            "R6", "1",
-            via1=(133.5, 76.5),
-            via2=(110.5, 67.08),
-            r2="U5", p2="4",
-            b_mid=[(133.5, 79.0), (110.5, 79.0)],
-            width_mm=0.45,
-        )
-        rf.route_pads("R6", "2", "U1", "2", width_mm=0.45, mid_pts=[(141.5, 67.08), (141.5, 64.38)])
-
-        # Strictly nested 4-wire ADF4351 SPI U-turns on B.Cu along bottom channel (y = 109..115)
-        for u1_p, u4_p, vx1, vx2, by in [
-            ("6", "7", 135.0, 57.5, 109.0),
-            ("5", "4", 137.0, 33.5, 111.0),
-            ("4", "3", 139.0, 31.8, 113.0),
-            ("3", "2", 141.0, 30.0, 115.0),
-        ]:
-            rf.sig_via_route(
-                "U1", u1_p,
-                via1=(vx1, rf.xy("U1", u1_p)[1]),
-                via2=(vx2, rf.xy("U4", u4_p)[1]),
-                r2="U4", p2=u4_p,
-                b_mid=[(vx1, by), (vx2, by)],
-                width_mm=0.38,
-            )
-
-        # Stitch SMD GND pads
-        rf.stitch_sma_gnd("J1")
-        for ref in ("C2", "C3", "C4", "R5", "R9", "C6", "C7", "C8", "C11"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.85)
-        rf.stitch_smd_gnd("C9", "2", dx=-1.9, dy=0.0)
-        rf.stitch_smd_gnd("C10", "2", dx=-1.9, dy=0.0)
-        for ref in ("U2", "FL1"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.9)
-        rf.stitch_smd_gnd("U3", "3", dx=0.0, dy=1.9)
-        rf.stitch_smd_gnd("T1", "2", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("T1", "3", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("R2", "2", dx=1.9, dy=0.0)
-        rf.stitch_smd_gnd("R4", "2", dx=1.9, dy=0.0)
-        rf.stitch_smd_gnd("U7", "5", dx=2.2, dy=0.0)
-        rf.stitch_smd_gnd("R10", "2", dx=1.9, dy=0.0)
-
-        rf.draw_board_frame_and_partition(
-            "PYNQ-Z1 SDR P2-UHF-4GHZ | SPF5189Z + ADF4351 + ADE-25MH + 78 MHz IF (170x100 mm)",
-            left_label="MICROWAVE / 0.4-4.4 GHz LNA, MIXER, PLL & BPF",
-            right_label="DIGITAL / AD9226 65 MSPS & ZYNQ-7020",
-        )
-        n_gnd_vias = rf.finish_with_gnd_pour_and_stitching()
-
-    verify_board_strict(sp, pp)
+    pp.write_bytes(pure_pcb)
+    verify_board_strict(sp, pp, fr4_origin=(ox, oy))
     export_outputs_local(
         sch_path=sp,
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p2-uhf-4ghz-schematic.png",
         board_png_specs=[(IMG_DIR / "pynq-sdr-p2-uhf-wiring.png", None)],
-        render_3d_specs=[{"out_png": IMG_DIR / "pynq-sdr-p2-uhf-3d.png", "rotate": "-32,0,24", "zoom": 1.0}],
     )
-    return {"name": stem, "size_mm": (170, 100), "gnd_vias": n_gnd_vias}
+    return {"name": stem, "board": board_code, "size_mm": (120, 80), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
 
-# ---------------------------------------------------------------------------
-# 5. `p3-hetero-sync` — Heterogeneous Zynq-7020 FPGA + Jetson AGX Orin 64GB Carrier
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# 5. `p3-hetero-sync` — 3.3V<->1.8V Sync Bridge on `SKV230` (`50x70 mm`)
+# ===========================================================================
 
 
-def build_p3_hetero_sync() -> Dict[str, object]:
-    proj_dir = THIS_DIR / "p3-hetero-sync"
+def build_p3_hetero_sync() -> Dict:
     stem = "p3-hetero-sync"
     docs_base = "pynq-sdr-p3-hetero-sync"
-    x1, y1, x2, y2 = 20.0, 25.0, 210.0, 135.0  # 190 x 110 mm
+    board_code = "SKV230"
+    spec = plib.PERF_SPECS[board_code]
+    ox, oy = spec["origin"]
 
-    with open_project_pair(
-        proj_dir=proj_dir,
-        stem=stem,
-        custom_sym_libs=CUSTOM_SYMS,
-        custom_fp_libs=CUSTOM_FPS,
-        title="PYNQ-Z1 SDR Part 3 — Heterogeneous Zynq-7020 + Jetson AGX Orin 64GB Co-Processing Carrier",
-        comment1="AD9226 RF Front-End + PYNQ-Z1 DDC + Cat6A GbE + TXS0108E 3.3V/1.8V + LogicTracer 100MHz",
-    ) as (kicad, sch, brd, sp, pp):
-        # --- Schematic ---
-        sch.section_box(g(5), g(8), g(50), g(34), "HF RF LPF, FT37-43 BALUN & AD9226 65 MSPS")
-        sch.section_box(g(5), g(36), g(50), g(66), "LT3042 +5VA LDO & Si5351A 65 MHz CLOCK")
-        sch.section_box(g(51), g(8), g(81), g(66), "PYNQ-Z1 DDC, CAT6A GbE & TXS0108E 3V3/1V8")
-        sch.section_box(g(83), g(8), g(112), g(66), "JETSON AGX ORIN 64GB & 100 MHz LOGIC TRACER")
+    def hole(c: int, r: int) -> Tuple[float, float]:
+        return (round(ox + (c - 1) * plib.PITCH, 4), round(oy + (r - 1) * plib.PITCH, 4))
 
-        # RF Front-End: AE1 + J1 + 5th-order 30 MHz LPF (C1, L1, C2, L2, C3) + T1 Balun + R1 (49.9R) -> U2 AD9226
-        sch.place("Device:Antenna", "AE1", "RF_ANT", g(7), g(17), SSO.SSO_0, exclude_board=True, ref_off=(-2.6, -2.0), val_off=(-2.6, -4.5))
-        sch.place("PYNQSDR:SMA_50R", "J1", "RFIN", g(10), g(20), SSO.SSO_0, footprint="PYNQSDR:SMA_Edge_Launch", ref_off=(0, -7.2), val_off=(0, 7.2))
-        sch.wire_ortho(sch.pin("AE1", "1"), sch.pin("J1", "1"), hv_first=False)
-        g_j1 = sch.power("GND", g(13), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J1", "2"), g_j1)
+    bench_fp = plib.make_bench_3d_fp(
+        "p3_hetero_sync",
+        board_code,
+        [
+            # Left `J1` -> standalone pink Digilent PYNQ-Z1
+            (hole(1, 5), "pynq_j4_pwr", 1, W_RED, 14.5),
+            (hole(1, 6), "pynq_ck_high", 1, W_YEL, 16.5),
+            (hole(1, 7), "pynq_ck_high", 2, W_GRN, 17.5),
+            (hole(1, 8), "pynq_ck_high", 3, W_CYN, 18.5),
+            (hole(1, 9), "pynq_ck_high", 4, W_ORG, 16.0),
+            (hole(1, 10), "pynq_ck_low", 2, W_PUR, 15.0),
+            (hole(1, 11), "pynq_ck_low", 3, W_BLU, 14.0),
+            (hole(1, 12), "pynq_j4_pwr", 3, W_BLK, 13.0),
+            # Right `J2` -> standalone Jetson AGX Orin 64GB 40-pin 1.8V header
+            (hole(24, 5), "orin_gpio40", 0, W_ORG, 14.5),
+            (hole(24, 6), "orin_gpio40", 1, W_YEL, 16.5),
+            (hole(24, 7), "orin_gpio40", 2, W_GRN, 17.5),
+            (hole(24, 8), "orin_gpio40", 3, W_CYN, 18.5),
+            (hole(24, 9), "orin_gpio40", 4, W_PUR, 16.0),
+            (hole(24, 10), "orin_gpio40", 5, W_BLK, 13.5),
+            # Bottom `J3` -> standalone Waveshare RP2040-Zero LogicTracer
+            (hole(10, 18), "rp2040_hdr", 0, W_PUR, 11.0),
+            (hole(11, 18), "rp2040_hdr", 1, W_BLU, 11.8),
+            (hole(12, 18), "rp2040_hdr", 2, W_CYN, 12.2),
+            (hole(13, 18), "rp2040_hdr", 3, W_ORG, 11.8),
+            (hole(14, 18), "rp2040_hdr", 4, W_BLK, 10.5),
+        ],
+        include_orin_and_rp2040=True,
+    )
 
-        for ref, val, ix in (("C1", "100pF", 15), ("C2", "220pF", 21), ("C3", "100pF", 27)):
-            sch.place("Device:C", ref, val, g(ix), g(22.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.4, -0.8), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-            gp = sch.power("GND", g(ix), g(26), SSO.SSO_0)
-            sch.wire(sch.pin(ref, "2"), gp)
-        for ref, val, ix in (("L1", "390nH", 18.0), ("L2", "390nH", 24.0)):
-            sch.place("Device:L", ref, val, g(ix), g(19), SSO.SSO_90, footprint="PYNQSDR:L_Toroid_T37_6_SMD", ref_off=(0, -3.4), val_off=(0, 3.4))
+    proj_dir = THIS_DIR / "p3-hetero-sync"
+    with open_project_pair(proj_dir, stem, CUSTOM_SYMS, CUSTOM_FPS, min_clearance_mm=0.20, min_track_width_mm=0.20) as (
+        _kicad,
+        sch,
+        brd,
+        sp,
+        pp,
+    ):
+        sch.section_box(12, 8, 286, 23, "Прямий екранований кабель Cat6a 1000BASE-T (апаратна синхронізація IEEE 1588 PTPv2)")
+        sch.section_box(12, 30, 68, 146, "Штатна Digilent PYNQ-Z1")
+        sch.section_box(74, 27, 215, 178, "Макетна плата FR4 SKV230 (50x70 мм, 24x18): міст 3,3 В <-> 1,8 В (TXS0108E на SKV442)")
+        sch.section_box(222, 30, 286, 124, "NVIDIA Jetson AGX Orin 64GB")
+        sch.section_box(222, 130, 286, 178, "RP2040 LogicTracer")
 
-        sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43", g(31), g(20), SSO.SSO_0, footprint="PYNQSDR:Balun_FT37_43_SMD", ref_off=(0, -7.2), val_off=(0, 7.2))
-        g_t1p = sch.power("GND", g(28), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "2"), g_t1p)
-        g_t1s = sch.power("GND", g(34), g(24), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("T1", "3"), g_t1s)
+        # Direct IEEE 1588 PTPv2 Gigabit Ethernet link routed cleanly via inter-box corridors (`x=71.12` and `x=218.44`)
+        u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_SYNC", "U1", "Digilent_PYNQ-Z1", g(35.56), g(88.90), exclude_board=True, ref_off=(0, -18.5), val_off=(0, 18.5))
+        u3 = sch.place("PYNQSDR:Jetson_AGX_Orin_64GB", "U3", "Jetson_AGX_Orin_64G", g(259.08), g(78.74), exclude_board=True, ref_off=(0, -18.5), val_off=(0, 18.5))
+        u4 = sch.place("PYNQSDR:RP2040_LogicTracer", "U4", "RP2040_LogicTracer", g(259.08), g(154.94), exclude_board=True, ref_off=(0, -10.5), val_off=(0, 10.5))
 
-        sch.wire(sch.pin("J1", "1"), sch.pin("L1", "1"))
-        sch.wire_mm(g(15), g(19), g(15), sch.pin("C1", "1").y / 1e6)
-        sch.junction_mm(g(15), g(19))
-        sch.wire(sch.pin("L1", "2"), sch.pin("L2", "1"))
-        sch.wire_mm(g(21), g(19), g(21), sch.pin("C2", "1").y / 1e6)
-        sch.junction_mm(g(21), g(19))
-        sch.wire(sch.pin("L2", "2"), sch.pin("T1", "1"))
-        sch.wire_mm(g(27), g(19), g(27), sch.pin("C3", "1").y / 1e6)
-        sch.junction_mm(g(27), g(19))
+        sch.wire_mm(u1["1"].x / 1e6, u1["1"].y / 1e6, 71.12, u1["1"].y / 1e6)
+        sch.wire_mm(71.12, u1["1"].y / 1e6, 71.12, 17.78)
+        sch.wire_mm(71.12, 17.78, 218.44, 17.78)
+        sch.wire_mm(218.44, 17.78, 218.44, u3["1"].y / 1e6)
+        sch.wire_mm(218.44, u3["1"].y / 1e6, u3["1"].x / 1e6, u3["1"].y / 1e6)
+        sch.label_mm("CAT6A_1000BASE_T_PTP", 132.08, 17.78, angle_deg=0.0, size_mm=1.05)
 
-        # U2: AD9226_65MSPS at (g(43), g(20)) -> 3=RFIN_50R at (g(37), g(19))!
-        sch.place("PYNQSDR:AD9226_65MSPS", "U2", "AD9226_65MSPS", g(43), g(20), SSO.SSO_0, footprint="PYNQSDR:AD9226_Module_9Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.place("Device:R", "R1", "49.9R", g(35), g(27.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-2.4, -0.8), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-        g_r1 = sch.power("GND", g(35), g(31), SSO.SSO_0)
-        sch.wire(sch.pin("R1", "2"), g_r1)
-        sch.wire(sch.pin("T1", "4"), sch.pin("U2", "3"))
-        sch.wire_chain_mm([(g(35), g(19)), (g(35), sch.pin("R1", "1").y / 1e6)])
-        sch.junction_mm(g(35), g(19))
+        # Left `J1` (`PLS_1x08`), Center `U2` (`TXS0108E` on `SKV442`), Right `J2` (`PLS_1x06`), Bottom `J3` (`PLS_1x05`)
+        j1 = sch.place("PYNQSDR:Header_PLS_8_R", "J1", "PLS_1x08_ZYNQ", g(81.28), g(81.28), footprint="PYNQSDR:PLS_1x08_V", ref_off=(0, -18.8), val_off=(0, -15.2))
+        u2 = sch.place("PYNQSDR:TXS0108E_SKV442", "U2", "TXS0108E_SKV442", g(144.78), g(78.74), footprint="PYNQSDR:Adapter_SKV442_TXS0108E", ref_off=(0, -15.5), val_off=(0, 15.5))
+        j2 = sch.place("PYNQSDR:Header_PLS_6_L", "J2", "PLS_1x06_ORIN", g(205.74), g(78.74), footprint="PYNQSDR:PLS_1x06_V", ref_off=(0, -16.2), val_off=(0, -12.6))
+        j3 = sch.place("PYNQSDR:Header_PLS_5_L", "J3", "PLS_1x05_DBG", g(205.74), g(152.40), footprint="PYNQSDR:PLS_1x05_H", ref_off=(0, -13.8), val_off=(0, -10.2))
 
-        p5va_u2 = sch.power("+5VA", g(35), g(13), SSO.SSO_0)
-        sch.wire_ortho(p5va_u2, sch.pin("U2", "1"), hv_first=False)
-        p3v3_u2 = sch.power("+3V3", g(36), g(17), SSO.SSO_0)
-        sch.wire_ortho(p3v3_u2, sch.pin("U2", "2"), hv_first=False)
-        g_u2a = sch.power("GND", g(38), g(28), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U2", "5"), g_u2a)
-        g_u2d = sch.power("GND", g(48), g(28), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U2", "9"), g_u2d)
-        sch.nc(sch.pin("U2", "7"))
-        sch.nc(sch.pin("U2", "8"))
+        # Off-board links `U1 <-> J1`, `J2 <-> U3`, `J3 <-> U4`
+        zynq_map = [
+            ("2", "1", "+3V3_IN"),
+            ("3", "2", "IO9_WAKE"),
+            ("4", "3", "IO10_1PPS"),
+            ("5", "4", "IO11_UDP"),
+            ("6", "5", "IO12_CFAR"),
+            ("7", "6", "IO8_ENV"),
+            ("8", "7", "IO13_TLAST"),
+        ]
+        for up, jp, nname in zynq_map:
+            stub_label(sch, u1[up], nname, "R", 3.81)
+        stub_gnd(sch, u1["9"], "R", 2.54)
 
-        # +5VA LDO (J4 + FB1 + U6 LT3042) & 65 MHz Clock (U5 Si5351A)
-        sch.place("Connector_Generic:Conn_01x02", "J4", "5V_IN", g(11), g(44), SSO.SSO_0, footprint="PYNQSDR:Power_Header_1x02_Perim", ref_off=(0, -4.2), val_off=(0, 5.2))
-        p5v_j4 = sch.power("+5V", g(8), g(41), SSO.SSO_0)
-        sch.wire_ortho(p5v_j4, sch.pin("J4", "1"), hv_first=False)
-        pf_5v = sch.pwr_flag(g(8), g(42), SSO.SSO_0)
-        sch.junction_mm(g(8), g(42))
-        g_j4 = sch.power("GND", g(8), g(48), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("J4", "2"), g_j4)
+        orin_map = [
+            ("1", "2", "+1V8_IN"),
+            ("2", "3", "P29_WAKE"),
+            ("3", "4", "P31_1PPS"),
+            ("4", "5", "P33_UDP"),
+            ("5", "6", "P35_CFAR"),
+        ]
+        for jp, up, nname in orin_map:
+            stub_label(sch, u3[up], nname, "L", 3.81)
+        stub_gnd(sch, u3["7"], "L", 2.54)
 
-        p5v_fb = sch.power("+5V", g(14), g(41), SSO.SSO_0)
-        sch.place("Device:L_Ferrite", "FB1", "600R@100M", g(16.5), g(43), SSO.SSO_90, footprint="PYNQSDR:L_1008_RF", ref_off=(0, -3.2), val_off=(0, 3.0))
-        sch.wire_ortho(p5v_fb, sch.pin("FB1", "1"), hv_first=False)
-        sch.place("Device:C", "C4", "100nF", g(19), g(48.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.4, -0.8), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-        g_c4 = sch.power("GND", g(19), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("C4", "2"), g_c4)
+        for pnum, nname in (("1", "GP2_ENV"), ("2", "GP3_TLAST"), ("3", "GP4_UDP"), ("4", "GP5_CFAR")):
+            stub_label(sch, u4[pnum], nname, "L", 3.81)
+        stub_gnd(sch, u4["5"], "L", 2.54)
 
-        sch.place("PYNQSDR:LT3042_LDO", "U6", "LT3042", g(25), g(45), SSO.SSO_0, footprint="PYNQSDR:MSOP10_LT3042", ref_off=(0, -9.8), val_off=(0, 9.8))
-        sch.wire(sch.pin("FB1", "2"), sch.pin("U6", "1"))
-        sch.wire_mm(g(19), g(43), g(19), sch.pin("C4", "1").y / 1e6)
-        sch.junction_mm(g(19), g(43))
-        sch.wire_chain_mm([(g(20), g(43)), (g(20), g(45)), (sch.pin("U6", "2").x / 1e6, g(45))])
-        sch.junction_mm(g(20), g(43))
-        pf_vin = sch.pwr_flag(g(20), g(41), SSO.SSO_0)
-        sch.wire_mm(g(20), g(41), g(20), g(43))
+        # --- Inside SKV230 Perfboard: Ferrite Filters, 220R Damping, Safe Cold-Boot OE, 100R Probe ---
+        fb1 = sch.place("Device:FerriteBead", "FB1", "600R@100M", g(106.68), g(43.18), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -3.8), val_off=(0, 3.8))
+        c1 = sch.place("Device:C", "C1", "100nF", g(121.92), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(4.2, -1.8), val_off=(4.2, 1.8))
 
-        sch.place("Device:R", "R5", "49.9k", g(21), g(51.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(2.3, 0.0), val_off=(2.3, 2.0))
-        sch.wire(sch.pin("U6", "3"), sch.pin("R5", "1"))
-        g_r5 = sch.power("GND", g(21), g(55), SSO.SSO_0)
-        sch.wire(sch.pin("R5", "2"), g_r5)
-        g_u6 = sch.power("GND", g(28), g(50), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U6", "5"), g_u6)
+        r1 = sch.place("Device:R", "R1", "220R", g(116.84), g(73.66), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r2 = sch.place("Device:R", "R2", "220R", g(116.84), g(81.28), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r3 = sch.place("Device:R", "R3", "220R", g(116.84), g(88.90), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r4 = sch.place("Device:R", "R4", "220R", g(116.84), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
 
-        p5va_o = sch.power("+5VA", g(35), g(40), SSO.SSO_0)
-        sch.place("Device:C", "C5", "10uF", g(31.5), g(46.5), SSO.SSO_0, footprint="PYNQSDR:C_1210_Bulk", ref_off=(-2.4, -0.8), val_off=(-2.4, 1.2), ref_align="R", val_align="R")
-        sch.place("Device:C", "C6", "100nF", g(35), g(46.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.6, -0.8), val_off=(2.6, 1.2), ref_align="L", val_align="L")
-        g_c5 = sch.power("GND", g(31.5), g(50), SSO.SSO_0)
-        g_c6 = sch.power("GND", g(35), g(50), SSO.SSO_0)
-        sch.wire(sch.pin("C5", "2"), g_c5)
-        sch.wire(sch.pin("C6", "2"), g_c6)
-        sch.wire_mm(sch.pin("U6", "4").x / 1e6, g(43), g(35), g(43))
-        sch.wire_mm(g(31.5), g(43), g(31.5), sch.pin("C5", "1").y / 1e6)
-        sch.junction_mm(g(31.5), g(43))
-        sch.wire_mm(g(35), g(40), g(35), sch.pin("C6", "1").y / 1e6)
-        sch.junction_mm(g(35), g(43))
+        fb2 = sch.place("Device:FerriteBead", "FB2", "600R@100M", g(182.88), g(43.18), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -3.8), val_off=(0, 3.8))
+        c2 = sch.place("Device:C", "C2", "100nF", g(167.64), g(50.80), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(-4.2, -1.8), val_off=(-4.2, 1.8))
 
-        # U5: Si5351A_CLK at (g(43), g(55)): 1=VDD_3V3(g(37),g(52)), 2=SCL(g(37),g(54)), 3=SDA(g(37),g(56)), 4=GND(g(37),g(58)), 5=CLK0(g(49),g(54))
-        sch.place("PYNQSDR:Si5351A_CLK", "U5", "Si5351A_65MHz", g(43), g(55), SSO.SSO_0, footprint="PYNQSDR:Si5351A_Module_5Pin", ref_off=(0, -11.8), val_off=(0, 11.8))
-        p3v3_u5 = sch.power("+3V3", g(26), g(52), SSO.SSO_0)
-        sch.place("Device:C", "C8", "100nF", g(26), g(56.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-2.3, -0.8), val_off=(-2.3, 1.2), ref_align="R", val_align="R")
-        g_c8 = sch.power("GND", g(26), g(60), SSO.SSO_0)
-        sch.wire(sch.pin("C8", "2"), g_c8)
-        sch.wire_mm(g(26), g(52), g(26), sch.pin("C8", "1").y / 1e6)
-        sch.wire_mm(g(26), g(52), sch.pin("U5", "1").x / 1e6, g(52))
-        sch.junction_mm(g(26), g(52))
+        r5 = sch.place("Device:R", "R5", "220R", g(170.18), g(73.66), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r6 = sch.place("Device:R", "R6", "220R", g(170.18), g(81.28), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r7 = sch.place("Device:R", "R7", "220R", g(170.18), g(88.90), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r8 = sch.place("Device:R", "R8", "220R", g(170.18), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
 
-        sch.place("Device:R", "R3", "4.7k", g(31.5), g(54), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -2.2), val_off=(0, 2.3))
-        sch.place("Device:R", "R4", "4.7k", g(31.5), g(59), SSO.SSO_90, footprint="PYNQSDR:R_0805_RF", ref_off=(0, -2.2), val_off=(0, 2.3))
-        sch.wire_mm(g(30), g(52), g(30), g(59))
-        sch.junction_mm(g(30), g(52))
-        sch.junction_mm(g(30), g(54))
-        sch.wire(sch.pin("R3", "2"), sch.pin("U5", "2"))
-        sch.wire_chain_mm([(sch.pin("R4", "2").x / 1e6, g(59)), (g(35), g(59)), (g(35), g(56)), (sch.pin("U5", "3").x / 1e6, g(56))])
-        g_u5 = sch.power("GND", g(36), g(62), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U5", "4"), g_u5)
+        # Cold-boot safe OE network (`R9 10k` to `+1V8_FILT`, `R10 100k` + `C3 100nF` to `GND`)
+        r9 = sch.place("Device:R", "R9", "10k", g(165.10), g(110.49), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(3.8, -1.8), val_off=(3.8, 1.8))
+        r10 = sch.place("Device:R", "R10", "100k", g(165.10), g(123.19), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2V", ref_off=(-4.2, -1.8), val_off=(-4.2, 1.8))
+        c3 = sch.place("Device:C", "C3", "100nF", g(180.34), g(123.19), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.2, -1.8), val_off=(4.2, 1.8))
 
-        sch.wire_chain_mm([
-            (sch.pin("U5", "5").x / 1e6, g(54)),
-            (g(50), g(54)),
-            (g(50), g(34)),
-            (g(36), g(34)),
-            (g(36), g(22)),
-            (sch.pin("U2", "4").x / 1e6, g(22)),
-        ])
+        # LogicTracer 100R isolation resistors (`R11..R14`)
+        r11 = sch.place("Device:R", "R11", "100R", g(129.54), g(142.24), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r12 = sch.place("Device:R", "R12", "100R", g(129.54), g(149.86), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r13 = sch.place("Device:R", "R13", "100R", g(129.54), g(157.48), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
+        r14 = sch.place("Device:R", "R14", "100R", g(129.54), g(165.10), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-0.8, -2.5), val_off=(0.8, -2.5))
 
-        # U1: PYNQ_Z1_HETERO at (g(63), g(20)):
-        # 1=PMOD_D11_0(g(56),g(16)), 7=3V3_IO(g(56),g(19)), 8=GND(g(56),g(24)),
-        # 2=RF_ENV_DET(g(70),g(16)), 3=AXIS_TLAST(g(70),g(18)), 4=WAKE_3V3(g(70),g(20)),
-        # 5=PPS_3V3(g(70),g(22)), 6=RGMII_ETH(g(70),g(24))
-        sch.place("PYNQSDR:PYNQ_Z1_HETERO", "U1", "PYNQ-Z1_DDC_DMA", g(63), g(20), SSO.SSO_0, footprint="PYNQSDR:PYNQ_Z1_Module_8Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        sch.wire(sch.pin("U2", "6"), sch.pin("U1", "1"))
+        # Wire `J1` (`x_pin = 88.90`) directly to `R1..R4` via strictly monotonic nested L-bus (zero crossings)
+        sch.wire_mm(j1["1"].x / 1e6, j1["1"].y / 1e6, 91.44, j1["1"].y / 1e6)
+        sch.wire_mm(91.44, j1["1"].y / 1e6, 91.44, 62.23)
+        sch.wire_mm(91.44, 62.23, 96.52, 62.23)
+        sch.label_mm("+3V3_IN", 96.52, 62.23, angle_deg=0.0, size_mm=1.0)
 
-        p3v3_u1 = sch.power("+3V3", g(53), g(19), SSO.SSO_0)
-        sch.wire(p3v3_u1, sch.pin("U1", "7"))
-        g_u1 = sch.power("GND", g(54), g(27), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U1", "8"), g_u1)
-        pf_gnd = sch.pwr_flag(g(54), g(26), SSO.SSO_0)
-        sch.wire_mm(g(54), g(26), g(54), g(27))
-        sch.junction_mm(g(54), g(26))
+        for jp, r_elem, jvx, sig_net in (
+            ("2", r1, None, "IO9_WAKE"),
+            ("3", r2, 100.33, "IO10_1PPS"),
+            ("4", r3, 97.79, "IO11_UDP"),
+            ("5", r4, 95.25, "IO12_CFAR"),
+        ):
+            if jvx is None:
+                sch.wire(j1[jp], r_elem["1"])
+            else:
+                sch.wire_mm(j1[jp].x / 1e6, j1[jp].y / 1e6, jvx, j1[jp].y / 1e6)
+                sch.wire_mm(jvx, j1[jp].y / 1e6, jvx, r_elem["1"].y / 1e6)
+                sch.wire_mm(jvx, r_elem["1"].y / 1e6, r_elem["1"].x / 1e6, r_elem["1"].y / 1e6)
+            sch.label_mm(sig_net, 101.60, r_elem["1"].y / 1e6, angle_deg=0.0, size_mm=0.90)
 
-        sch.wire_mm(sch.pin("U1", "2").x / 1e6, g(16), g(75), g(16))
-        sch.label_mm("CH0_ENV", g(75), g(16))
-        sch.wire_mm(sch.pin("U1", "3").x / 1e6, g(18), g(75), g(18))
-        sch.label_mm("CH1_TLAST", g(75), g(18))
+        sch.wire_mm(j1["6"].x / 1e6, j1["6"].y / 1e6, 92.71, j1["6"].y / 1e6)
+        sch.wire_mm(92.71, j1["6"].y / 1e6, 92.71, 104.14)
+        sch.wire_mm(92.71, 104.14, 101.60, 104.14)
+        sch.label_mm("IO8_ENV", 101.60, 104.14, angle_deg=0.0, size_mm=0.95)
 
-        # J2: Shielded Cat6A RJ45 Link at (g(76), g(28)) between U1.6 (RGMII_ETH) and U4.4 (MGBE_RJ45)
-        sch.place("PYNQSDR:RJ45_Shielded_Cat6A", "J2", "Cat6A_1000BASE-T", g(76), g(28), SSO.SSO_0, footprint="PYNQSDR:RJ45_Cat6A_Coupler_Perim", ref_off=(0, -9.2), val_off=(0, -11.4))
-        sch.wire_chain_mm([(sch.pin("U1", "6").x / 1e6, g(24)), (g(71), g(24)), (g(71), g(27)), (sch.pin("J2", "1").x / 1e6, g(27))])
-        g_j2 = sch.power("GND", g(76), g(35), SSO.SSO_0)
-        sch.wire(sch.pin("J2", "3"), g_j2)
+        sch.wire_mm(j1["7"].x / 1e6, j1["7"].y / 1e6, 90.17, j1["7"].y / 1e6)
+        sch.wire_mm(90.17, j1["7"].y / 1e6, 90.17, 111.76)
+        sch.wire_mm(90.17, 111.76, 101.60, 111.76)
+        sch.label_mm("IO13_TLAST", 101.60, 111.76, angle_deg=0.0, size_mm=0.95)
+        stub_gnd(sch, j1["8"], "D", 5.08, with_pwr_flag=True)
 
-        # U3: TXS0108E_Shifter at (g(66), g(50)):
-        # 2=VCCB_3V3(g(60),g(46)), 3=B1_WAKE(g(60),g(49)), 4=B2_PPS(g(60),g(51)), 5=OE(g(60),g(53)),
-        # 6=GND(g(66),g(56)), 1=VCCA_1V8(g(72),g(46)), 7=A1_WAKE_1V8(g(72),g(49)), 8=A2_PPS_1V8(g(72),g(51))
-        sch.place("PYNQSDR:TXS0108E_Shifter", "U3", "TXS0108E", g(66), g(50), SSO.SSO_0, footprint="PYNQSDR:TSSOP20_TXS0108E", ref_off=(0, -14.8), val_off=(-1.8, 15.2))
-        p3v3_u3 = sch.power("+3V3", g(55), g(43), SSO.SSO_0)
-        sch.place("Device:C", "C7", "100nF", g(55), g(48.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(-1.6, -0.8), val_off=(-1.6, 1.2), ref_align="R", val_align="R")
-        g_c7 = sch.power("GND", g(55), g(52), SSO.SSO_0)
-        sch.wire(sch.pin("C7", "2"), g_c7)
-        sch.wire_mm(g(55), g(43), g(55), sch.pin("C7", "1").y / 1e6)
-        sch.wire_mm(g(55), g(46), sch.pin("U3", "2").x / 1e6, g(46))
-        sch.junction_mm(g(55), g(46))
+        stub_label(sch, fb1["1"], "+3V3_IN", "L", 3.81)
+        sch.wire_ortho(fb1["2"], u2["1"], hv_first=True)
+        sch.wire_ortho(c1["1"], v2n(c1["1"].x, fb1["2"].y))
+        sch.junction(v2n(c1["1"].x, fb1["2"].y))
+        stub_gnd(sch, c1["2"], "D", 2.54)
+        p_f3 = sch.pwr_flag(fb1["2"].x / 1e6, fb1["2"].y / 1e6 - 5.08)
+        sch.wire(p_f3, fb1["2"])
+        sch.junction(fb1["2"])
 
-        # WAKE_3V3 & PPS_3V3 from U1.4 / U1.5 into U3.3 / U3.4 via clean local labels
-        sch.wire_mm(sch.pin("U1", "4").x / 1e6, g(20), g(75), g(20))
-        sch.label_mm("WAKE_3V3", g(75), g(20))
-        sch.wire_mm(sch.pin("U1", "5").x / 1e6, g(22), g(75), g(22))
-        sch.label_mm("PPS_3V3", g(75), g(22))
+        for (r_elem, u2_pin), vx in zip(
+            ((r1, "2"), (r2, "3"), (r3, "4"), (r4, "5")),
+            (128.27, 127.00, 125.73, 124.46),
+        ):
+            vx_nm = int(round(g(vx) * 1e6))
+            sch.wire(r_elem["2"], v2n(vx_nm, r_elem["2"].y))
+            sch.wire(v2n(vx_nm, r_elem["2"].y), v2n(vx_nm, u2[u2_pin].y))
+            sch.wire(v2n(vx_nm, u2[u2_pin].y), u2[u2_pin])
+        stub_gnd(sch, u2["6"], "L", 2.54)
 
-        sch.wire_mm(g(56), g(49), sch.pin("U3", "3").x / 1e6, g(49))
-        sch.label_mm("WAKE_3V3", g(56), g(49))
-        sch.wire_mm(g(56), g(51), sch.pin("U3", "4").x / 1e6, g(51))
-        sch.label_mm("PPS_3V3", g(56), g(51))
+        # Wire `J2` (`x_pin = 198.12`) & `1.8V` Orin side via strictly monotonic nested L-bus (zero crossings)
+        sch.wire_mm(j2["1"].x / 1e6, j2["1"].y / 1e6, 195.58, j2["1"].y / 1e6)
+        sch.wire_mm(195.58, j2["1"].y / 1e6, 195.58, 62.23)
+        sch.wire_mm(195.58, 62.23, 190.50, 62.23)
+        sch.label_mm("+1V8_IN", 190.50, 62.23, angle_deg=180.0, size_mm=1.0)
+        stub_gnd(sch, j2["6"], "D", 5.08)
 
-        # OE pulled to +1V8 via R2 (10k), plus C9 (100nF) decoupling VCCA_1V8
-        p1v8_oe = sch.power("+1V8", g(58), g(55), SSO.SSO_0)
-        sch.place("Device:R", "R2", "10k", g(58), g(58.5), SSO.SSO_0, footprint="PYNQSDR:R_0805_RF", ref_off=(-2.2, -0.8), val_off=(-2.2, 1.2), ref_align="R", val_align="R")
-        sch.wire(p1v8_oe, sch.pin("R2", "1"))
-        sch.wire_chain_mm([(g(58), sch.pin("R2", "2").y / 1e6), (g(58), g(62)), (g(60), g(62)), (g(60), g(53))])
+        stub_label(sch, fb2["2"], "+1V8_IN", "R", 3.81)
+        sch.wire_ortho(fb2["1"], u2["7"], hv_first=True)
+        sch.wire_ortho(c2["1"], v2n(c2["1"].x, fb2["1"].y))
+        sch.junction(v2n(c2["1"].x, fb2["1"].y))
+        stub_gnd(sch, c2["2"], "D", 2.54)
+        p_f18 = sch.pwr_flag(fb2["1"].x / 1e6, fb2["1"].y / 1e6 - 5.08)
+        sch.wire(p_f18, fb2["1"])
+        sch.junction(fb2["1"])
+        sch.label_mm("+1V8_FILT", c2["1"].x / 1e6, fb2["1"].y / 1e6, angle_deg=0.0, size_mm=1.0)
 
-        p1v8_u3 = sch.power("+1V8", g(74), g(39), SSO.SSO_0)
-        sch.place("Device:C", "C9", "100nF", g(77), g(42.5), SSO.SSO_0, footprint="PYNQSDR:C_0805_RF", ref_off=(2.1, 0.0), val_off=(2.1, 2.0))
-        g_c9 = sch.power("GND", g(77), g(46), SSO.SSO_0)
-        sch.wire(sch.pin("C9", "2"), g_c9)
-        sch.wire_chain_mm([(g(74), g(39)), (g(74), g(46)), (sch.pin("U3", "1").x / 1e6, g(46))])
-        sch.wire_chain_mm([(g(74), g(40)), (g(77), g(40)), (g(77), sch.pin("C9", "1").y / 1e6)])
-        sch.junction_mm(g(74), g(40))
+        for (r_elem, u2_pin, jp, jvx, sig_net), vx in zip(
+            (
+                (r5, "8", "2", None, "P29_WAKE"),
+                (r6, "9", "3", 189.23, "P31_1PPS"),
+                (r7, "10", "4", 191.77, "P33_UDP"),
+                (r8, "11", "5", 194.31, "P35_CFAR"),
+            ),
+            (161.29, 162.56, 163.83, 165.10),
+        ):
+            vx_nm = int(round(g(vx) * 1e6))
+            sch.wire(u2[u2_pin], v2n(vx_nm, u2[u2_pin].y))
+            sch.wire(v2n(vx_nm, u2[u2_pin].y), v2n(vx_nm, r_elem["1"].y))
+            sch.wire(v2n(vx_nm, r_elem["1"].y), r_elem["1"])
+            if jvx is None:
+                sch.wire(r_elem["2"], j2[jp])
+            else:
+                sch.wire_mm(r_elem["2"].x / 1e6, r_elem["2"].y / 1e6, jvx, r_elem["2"].y / 1e6)
+                sch.wire_mm(jvx, r_elem["2"].y / 1e6, jvx, j2[jp].y / 1e6)
+                sch.wire_mm(jvx, j2[jp].y / 1e6, j2[jp].x / 1e6, j2[jp].y / 1e6)
+            sch.label_mm(sig_net, 176.53, r_elem["2"].y / 1e6, angle_deg=0.0, size_mm=0.90)
 
-        g_u3 = sch.power("GND", g(66), g(59), SSO.SSO_0)
-        sch.wire(sch.pin("U3", "6"), g_u3)
+        # Wire cold-boot `OE` (`u2["12"]`)
+        stub_label(sch, r9["1"], "+1V8_FILT", "U", 2.54)
+        sch.wire(r9["2"], r10["1"])
+        oe_y = round(0.5 * (r9["2"].y + r10["1"].y) / 1e6, 4)
+        sch.wire_ortho(u2["12"], v2n(r9["2"].x, int(round(oe_y * 1e6))), hv_first=False)
+        sch.junction_mm(r9["2"].x / 1e6, oe_y)
+        sch.wire_mm(r9["2"].x / 1e6, oe_y, c3["1"].x / 1e6, oe_y)
+        sch.wire_mm(c3["1"].x / 1e6, oe_y, c3["1"].x / 1e6, c3["1"].y / 1e6)
+        stub_gnd(sch, r10["2"], "D", 2.54)
+        stub_gnd(sch, c3["2"], "D", 2.54)
 
-        # U4: Jetson_AGX_Orin_64GB at (g(95), g(25)):
-        # 1=1V8_REF(g(88),g(21)), 2=PIN29_WAKE(g(88),g(23)), 3=PIN31_PPS(g(88),g(25)),
-        # 4=MGBE_RJ45(g(88),g(27)), 5=GND(g(88),g(29)), 6=PIN33_STRB(g(102),g(23)), 7=PIN35_CFAR(g(102),g(26))
-        sch.place("PYNQSDR:Jetson_AGX_Orin_64GB", "U4", "Jetson_AGX_Orin_64GB", g(95), g(25), SSO.SSO_0, footprint="PYNQSDR:Jetson_AGX_Orin_Module_7Pin", ref_off=(0, -17.2), val_off=(0, 17.2))
-        p1v8_orin = sch.power("+1V8", g(86), g(18), SSO.SSO_0)
-        sch.wire_ortho(p1v8_orin, sch.pin("U4", "1"), hv_first=False)
-
-        # Connect J2.2 (g(80), g(27)) directly to U4.4 (g(88), g(27))!
-        sch.wire(sch.pin("J2", "2"), sch.pin("U4", "4"))
-
-        # Connect U3.7 (WAKE_1V8) -> U4.2 & U3.8 (PPS_1V8) -> U4.3
-        sch.wire_chain_mm([(sch.pin("U3", "7").x / 1e6, g(49)), (g(84), g(49)), (g(84), g(23)), (sch.pin("U4", "2").x / 1e6, g(23))])
-        sch.wire_chain_mm([(sch.pin("U3", "8").x / 1e6, g(51)), (g(85), g(51)), (g(85), g(25)), (sch.pin("U4", "3").x / 1e6, g(25))])
-
-        g_u4 = sch.power("GND", g(86), g(33), SSO.SSO_0)
-        sch.wire_ortho(sch.pin("U4", "5"), g_u4)
-
-        sch.wire_mm(sch.pin("U4", "6").x / 1e6, g(23), g(108), g(23))
-        sch.label_mm("CH2_UDP", g(108), g(23))
-        sch.wire_mm(sch.pin("U4", "7").x / 1e6, g(26), g(108), g(26))
-        sch.label_mm("CH3_CFAR", g(108), g(26))
-
-        # J3: LogicTracer_100MHz at (g(99), g(52)):
-        # 1=CH0_ENV(g(93),g(49)), 2=CH1_TLAST(g(93),g(51)), 3=CH2_UDP(g(93),g(53)), 4=CH3_CFAR(g(93),g(55)), 5=GND(g(99),g(57))
-        sch.place("PYNQSDR:LogicTracer_100MHz", "J3", "LogicTracer_100MHz", g(99), g(52), SSO.SSO_0, footprint="PYNQSDR:Logic_Header_1x05_Perim", ref_off=(0, -12.2), val_off=(0, 15.8))
-        for pin_n, lbl, iy in (("1", "CH0_ENV", 49), ("2", "CH1_TLAST", 51), ("3", "CH2_UDP", 53), ("4", "CH3_CFAR", 55)):
-            sch.wire_mm(g(88), g(iy), sch.pin("J3", pin_n).x / 1e6, g(iy))
-            sch.label_mm(lbl, g(88), g(iy))
-        g_j3 = sch.power("GND", g(99), g(60), SSO.SSO_0)
-        sch.wire(sch.pin("J3", "5"), g_j3)
-
+        # Wire LogicTracer `100R` probe resistors -> `J3`
+        for r_elem, in_net, jp, out_net, jvx in (
+            (r11, "IO8_ENV", "1", "GP2_ENV", 195.58),
+            (r12, "IO13_TLAST", "2", "GP3_TLAST", None),
+            (r13, "IO11_UDP", "3", "GP4_UDP", 190.50),
+            (r14, "IO12_CFAR", "4", "GP5_CFAR", 193.04),
+        ):
+            stub_label(sch, r_elem["1"], in_net, "L", 3.81)
+            if jvx is None:
+                sch.wire(r_elem["2"], j3[jp])
+            else:
+                sch.wire_mm(r_elem["2"].x / 1e6, r_elem["2"].y / 1e6, jvx, r_elem["2"].y / 1e6)
+                sch.wire_mm(jvx, r_elem["2"].y / 1e6, jvx, j3[jp].y / 1e6)
+                sch.wire_mm(jvx, j3[jp].y / 1e6, j3[jp].x / 1e6, j3[jp].y / 1e6)
+            sch.label_mm(out_net, 140.97, r_elem["2"].y / 1e6, angle_deg=0.0, size_mm=0.95)
+        stub_gnd(sch, j3["5"], "D", 2.54)
         sch.finish()
 
-        # --- 2-Layer Heterogeneous RF / FPGA / Orin PCB Layout (`190 x 110 mm`) ---
+        # --- FR4 Perfboard Layout (`SKV230`: `24 x 18` holes) ---
         brd.sync_from_schematic()
-        rf = RfPcbHelper(brd, x1, y1, x2, y2, x_part=86.0)
+        pf = PerfboardPcbHelper(brd, board_code)
 
-        # Perimeter connectors facing strictly OUTWARD:
-        # 1) Left-edge SMA J1 (x=20.0, y=80.0, dy=55.0, angle=0 -> gold barrel faces -X outward!)
-        brd.place_fp("J1", 20.0, 80.0, angle_deg=0.0, ref_dx=4.5, ref_dy=-5.8)
-        # 2) Top-edge Aux 5V Header J4 (x=28.0, y=29.0, angle=-90 -> clear of ANALOG label!)
-        brd.place_fp("J4", 28.0, 29.0, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.4)
-        # 3) Top-edge Shielded Cat6A RJ45 J2 (x=145.0, dx=125.0, y=31.0, angle=0 -> port faces -Y outward!)
-        brd.place_fp("J2", 145.0, 31.0, angle_deg=0.0, ref_dx=-11.5, ref_dy=2.5)
-        # 4) Bottom-edge LogicTracer 100 MHz J3 (x=145.0, dx=125.0, y=131.4, angle=-90 -> pins face +Y outward!)
-        brd.place_fp("J3", 145.0, 131.4, angle_deg=-90.0, ref_dx=9.5, ref_dy=-1.8)
+        pf.place_grid("J1", 1, 5, ref_dx=2.4, ref_dy=-2.6)
+        pf.place_grid("J2", 24, 5, ref_dx=-2.4, ref_dy=-2.6)
+        pf.place_grid("J3", 10, 18, ref_dx=5.1, ref_dy=-2.6)
 
-        # Compact 5th-order 30 MHz LPF + FT37-43 Balun (left RF front-end)
-        brd.place_fp("C1", 29.0, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L1", 35.5, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C2", 42.0, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("L2", 48.5, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.4)
-        brd.place_fp("C3", 55.0, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
-        brd.place_fp("T1", 63.5, 82.54, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.6)
-        brd.place_fp("R1", 72.5, 86.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("U2", 10, 4, ref_dx=6.35, ref_dy=-2.6, body_span=(-1, -1, 6, 10))
 
-        # LT3042 +5VA LDO (top-left analog island)
-        brd.place_fp("FB1", 53.0, 38.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-3.2)
-        brd.place_fp("C4", 58.0, 43.5, angle_deg=-90.0, ref_dx=-3.4, ref_dy=0.0)
-        brd.place_fp("U6", 64.5, 40.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-4.5)
-        brd.place_fp("R5", 64.5, 47.5, angle_deg=0.0, ref_dx=0.0, ref_dy=4.2)
-        brd.place_fp("C5", 73.5, 43.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=5.2)
-        brd.place_fp("C6", 79.5, 43.5, angle_deg=-90.0, ref_dx=0.0, ref_dy=4.6)
+        pf.place_grid("FB1", 3, 2, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("C1", 6, 2, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R1", 5, 5, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R2", 5, 7, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R3", 5, 9, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R4", 5, 11, ref_dx=2.5, ref_dy=-1.95)
 
-        # AD9226 (U2) & Si5351A 65 MHz Clock (U5)
-        brd.place_fp("U2", 95.0, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-        brd.place_fp("U5", 68.0, 112.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-9.8)
-        brd.place_fp("C8", 56.5, 106.0, angle_deg=-90.0, ref_dx=-5.2, ref_dy=0.0)
-        brd.place_fp("R3", 56.5, 112.5, angle_deg=0.0, ref_dx=-5.2, ref_dy=0.0)
-        brd.place_fp("R4", 56.5, 117.5, angle_deg=0.0, ref_dx=0.0, ref_dy=2.8)
+        pf.place_grid("FB2", 20, 2, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("C2", 17, 2, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R5", 18, 5, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R6", 18, 7, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R7", 18, 9, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R8", 18, 11, ref_dx=2.5, ref_dy=-1.95)
 
-        # PYNQ-Z1 DDC/DMA (U1), TXS0108E Level Shifter (U3), Jetson AGX Orin 64GB (U4)
-        brd.place_fp("U1", 128.0, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-17.2)
-        brd.place_fp("U3", 156.5, 86.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-6.2)
-        brd.place_fp("C7", 150.5, 77.5, angle_deg=90.0, ref_dx=-3.0, ref_dy=0.0)
-        brd.place_fp("R2", 150.5, 95.5, angle_deg=0.0, ref_dx=0.0, ref_dy=2.6)
-        brd.place_fp("C9", 157.5, 75.0, angle_deg=180.0, ref_dx=0.0, ref_dy=-3.0)
-        brd.place_fp("U4", 184.5, 80.0, angle_deg=0.0, ref_dx=0.0, ref_dy=-18.5)
+        pf.place_grid("R9", 17, 14, ref_dx=-2.1, ref_dy=2.5)
+        pf.place_grid("R10", 19, 14, ref_dx=0.0, ref_dy=-2.0)
+        pf.place_grid("C3", 21, 14, ref_dx=2.1, ref_dy=2.5)
 
-        brd.commit_placements()
+        pf.place_grid("R11", 3, 14, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R12", 3, 16, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R13", 7, 14, ref_dx=2.5, ref_dy=-1.95)
+        pf.place_grid("R14", 7, 16, ref_dx=2.5, ref_dy=-1.95)
 
-        # 50-Ohm RF Front-End Chain (0.85 mm F.Cu along y = 80.0)
-        rf.rf_pads("J1", "1", "L1", "1")
-        rf.route_pads("C1", "1", "L1", "1", width_mm=0.55, mid_pts=[(29.0, 80.0)])
-        rf.rf_pads("L1", "2", "L2", "1")
-        rf.route_pads("C2", "1", "L1", "2", width_mm=0.55, mid_pts=[(42.0, 80.0)])
-        rf.rf_pads("L2", "2", "T1", "1")
-        rf.route_pads("C3", "1", "L2", "2", width_mm=0.55, mid_pts=[(55.0, 80.0)])
-        rf.rf_pads("T1", "4", "U2", "3")
-        rf.route_pads("R1", "1", "T1", "4", width_mm=0.55, mid_pts=[(72.5, 80.0)])
-
-        # J4 (+5V) -> FB1 -> U6 LT3042 -> +5VA -> U2.1 (84.0, 69.84)
-        rf.route_pads("J4", "1", "FB1", "1", width_mm=0.65, mid_pts=[(44.0, 29.0), (44.0, 38.0)])
-        rf.route_pads("FB1", "2", "U6", "1", width_mm=0.60, hv_first=True)
-        rf.route_pads("U6", "1", "U6", "2", width_mm=0.50, mid_pts=[(60.2, 38.0), (60.2, 40.0)])
-        rf.route_pads("C4", "1", "U6", "1", width_mm=0.50, mid_pts=[(58.0, 38.0)])
-        rf.route_pads("U6", "3", "R5", "1", width_mm=0.40, mid_pts=[(60.2, 42.0), (60.2, 47.5)])
-        rf.route_pads("U6", "4", "C5", "1", width_mm=0.65, mid_pts=[(73.5, 38.5)])
-        rf.route_pads("C5", "1", "C6", "1", width_mm=0.65, mid_pts=[(73.5, 38.5), (79.5, 38.5)])
-        rf.route_pads("C6", "1", "U2", "1", width_mm=0.65, mid_pts=[(81.5, 42.45), (81.5, 69.84)])
-
-        # Si5351A 65 MHz Clock: U5.5 (73.5, 112.0) -> U2.4 (84.0, 85.08)
-        rf.route_pads("U5", "5", "U2", "4", width_mm=0.45, mid_pts=[(80.5, 112.0), (80.5, 85.08)])
-
-        # +3V3 distribution: U1.7 -> U2.2 (84.0, 74.92), U5.1/C8/R3/R4, U3.2/C7
-        u1_7_y = rf.xy("U1", "7")[1]
-        rf.sig_via_route(
-            "U1", "7",
-            via1=(114.0, u1_7_y),
-            via2=(81.5, 74.92),
-            r2="U2", p2="2",
-            b_mid=[(114.0, 60.0), (81.5, 60.0)],
-            width_mm=0.60,
+        pf.commit_and_index()
+        pf.route_all_nets(
+            priority_clk_nets=["IO10_1PPS", "P31_1PPS", "IO9_WAKE", "P29_WAKE"],
+            power_nets=["+3V3_IN", "+1V8_IN", "+1V8_FILT"],
         )
-        rf.sig_via_route(
-            "U2", "2",
-            via1=(78.5, 74.92),
-            via2=(53.5, 104.95),
-            r2="C8", p2="1",
-            b_mid=[(78.5, 104.95)],
-            width_mm=0.55,
-        )
-        rf.route_pads("C8", "1", "U5", "1", width_mm=0.50, mid_pts=[(59.5, 104.95), (59.5, 106.92)])
-        rf.route_pads("C8", "1", "R3", "1", width_mm=0.50, mid_pts=[(53.5, 104.95), (53.5, 112.5)])
-        rf.route_pads("R3", "1", "R4", "1", width_mm=0.50, mid_pts=[(53.5, 112.5), (53.5, 117.5)])
-        rf.route_pads("R3", "2", "U5", "2", width_mm=0.38, mid_pts=[(59.5, 112.5), (59.5, 109.46)])
-        rf.route_pads("R4", "2", "U5", "3", width_mm=0.38, mid_pts=[(60.2, 117.5), (60.2, 114.54)])
+        n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 
-        rf.sig_via_route(
-            "U1", "7",
-            via1=(116.5, u1_7_y - 2.5),
-            via2=(153.5, 80.8),
-            r2="U3", p2="2",
-            b_mid=[(116.5, 56.5), (153.5, 56.5)],
-            width_mm=0.55,
-        )
-        rf.route_pads("C7", "1", "U3", "2", width_mm=0.50, mid_pts=[(150.5, 83.0)])
+        pure_pcb = pp.read_bytes()
+        brd.place_mechanical(bench_fp, "H99", ox, oy)
+        brd.board.save()
+        render_bench_3d_png(pp, IMG_DIR / "pynq-sdr-p3-orin-3d.png", rotate="-32,0,20", zoom=0.22, pivot_cm="0.55,-0.2,0")
 
-        # Parallel ADC data bus: U2.6 (106.0, 72.38) -> U1.1
-        rf.route_pads("U2", "6", "U1", "1", width_mm=0.45, mid_pts=[(107.5, 72.38), (107.5, rf.xy("U1", "1")[1])])
-
-        # Cat6A High-Speed Ethernet Link: U1.6 -> J2.1 (141.19, 33.54), J2.2 (148.81, 33.54) -> U4.4 (via clean U4 interior x=170.0!)
-        rf.sig_via_route(
-            "U1", "6",
-            via1=(141.19, 96.5),
-            via2=(141.19, 60.0),
-            r2="J2", p2="1",
-            width_mm=0.55,
-        )
-        rf.route_pads("J2", "2", "U4", "4", width_mm=0.55, mid_pts=[(170.0, 33.54), (170.0, rf.xy("U4", "4")[1])])
-
-        # TXS0108E 3.3V <-> 1.8V Hardware Trigger & 1PPS Sync:
-        rf.route_pads("U1", "4", "U3", "3", width_mm=0.42, mid_pts=[(149.2, rf.xy("U1", "4")[1]), (149.2, 85.0)])
-        rf.route_pads("U1", "5", "U3", "4", width_mm=0.42, mid_pts=[(148.5, rf.xy("U1", "5")[1]), (148.5, 87.0)])
-
-        # +1V8 from Orin U4.1 -> C9.1 (158.55, 75.0) -> U3.1 (159.9, 83.5) -> R2.1, and R2.2 -> U3.5 (153.1, 89.0)
-        rf.route_pads("U4", "1", "C9", "1", width_mm=0.50, mid_pts=[(158.55, rf.xy("U4", "1")[1])])
-        rf.route_pads("C9", "1", "U3", "1", width_mm=0.50, mid_pts=[(159.9, 75.0)])
-        rf.sig_via_route(
-            "C9", "1",
-            via1=(158.55, 78.2),
-            via2=(147.8, 95.5),
-            r2="R2", p2="1",
-            b_mid=[(158.55, 102.0), (147.8, 102.0)],
-            width_mm=0.42,
-        )
-        rf.route_pads("R2", "2", "U3", "5", width_mm=0.38, mid_pts=[(153.1, 95.5)])
-
-        # Translated 1.8V outputs: U3.7 (159.9, 86.0) -> U4.2; U3.8 (159.9, 88.5) -> U4.3
-        rf.route_pads("U3", "7", "U4", "2", width_mm=0.42, mid_pts=[(161.6, 86.0), (161.6, rf.xy("U4", "2")[1])])
-        rf.route_pads("U3", "8", "U4", "3", width_mm=0.42, mid_pts=[(163.6, 88.5), (163.6, rf.xy("U4", "3")[1])])
-
-        # 100 MHz LogicTracer 4-Channel Probe Bus -> Bottom-Edge J3:
-        # J3 pads at angle=-90 around (145.0, 131.4): 1=(150.08,131.4), 2=(147.54,131.4), 3=(145.0,131.4), 4=(142.46,131.4), 5=(139.92,131.4)=GND
-        rf.sig_via_route(
-            "U1", "2",
-            via1=(136.0, rf.xy("U1", "2")[1]),
-            via2=(150.08, 127.5),
-            r2="J3", p2="1",
-            b_mid=[(136.0, 127.5)],
-            width_mm=0.40,
-        )
-        rf.sig_via_route(
-            "U1", "3",
-            via1=(138.5, rf.xy("U1", "3")[1]),
-            via2=(147.54, 125.0),
-            r2="J3", p2="2",
-            b_mid=[(138.5, 125.0)],
-            width_mm=0.40,
-        )
-        rf.route_pads("U4", "6", "J3", "3", width_mm=0.42, mid_pts=[(206.0, rf.xy("U4", "6")[1]), (206.0, 118.0), (145.0, 118.0)])
-        rf.route_pads("U4", "7", "J3", "4", width_mm=0.42, mid_pts=[(204.0, rf.xy("U4", "7")[1]), (204.0, 115.5), (142.46, 115.5)])
-
-        # Stitch SMD GND pads
-        rf.stitch_sma_gnd("J1")
-        for ref in ("C1", "C2", "C3", "R1", "C4", "C5", "C6", "C8"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=1.85)
-        for ref in ("C7", "C9"):
-            rf.stitch_smd_gnd(ref, "2", dx=0.0, dy=-1.85)
-        rf.stitch_smd_gnd("T1", "2", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("T1", "3", dx=0.0, dy=2.0)
-        rf.stitch_smd_gnd("U6", "5", dx=2.2, dy=0.0)
-        rf.stitch_smd_gnd("R5", "2", dx=1.9, dy=0.0)
-        rf.stitch_smd_gnd("U3", "6", dx=0.0, dy=2.1)
-
-        rf.draw_board_frame_and_partition(
-            "PYNQ-Z1 SDR P3-HETERO | AD9226 + ZYNQ-7020 + ORIN 64GB (190x110 mm)",
-            left_label="ANALOG / HF LPF & LT3042",
-            right_label="DIGITAL / ZYNQ-7020 & ORIN",
-            ruler_offset_mm=15.0,
-            lx_override=61.0,
-            rx_override=113.0,
-            title_x_override=80.0,
-        )
-        n_gnd_vias = rf.finish_with_gnd_pour_and_stitching()
-
-    verify_board_strict(sp, pp)
+    pp.write_bytes(pure_pcb)
+    verify_board_strict(sp, pp, fr4_origin=(ox, oy))
     export_outputs_local(
         sch_path=sp,
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p3-hetero-sync-schematic.png",
         board_png_specs=[(IMG_DIR / "pynq-sdr-p3-orin-wiring.png", None)],
-        render_3d_specs=[{"out_png": IMG_DIR / "pynq-sdr-p3-orin-3d.png", "rotate": "-30,0,24", "zoom": 1.0}],
     )
-    return {"name": stem, "size_mm": (190, 110), "gnd_vias": n_gnd_vias}
+    return {"name": stem, "board": board_code, "size_mm": (70, 50), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
 
 # ---------------------------------------------------------------------------
@@ -2502,7 +1752,6 @@ def build_p3_hetero_sync() -> Dict[str, object]:
 
 
 def main() -> None:
-    # Ensure custom PYNQSDR symbol/footprint/3D libraries are up to date
     plib.build_all()
 
     builders = [
@@ -2512,7 +1761,7 @@ def main() -> None:
         build_p2_uhf_4ghz,
         build_p3_hetero_sync,
     ]
-    only = set(sys.argv[1:])
+    only = {a for a in sys.argv[1:] if not a.startswith("--")}
     results = []
     try:
         for fn in builders:
@@ -2521,15 +1770,21 @@ def main() -> None:
                 continue
             print(f"\n>>> Building, Verifying & Exporting [{tag}] ...")
             info = fn()
-            print(f"    PASS [{info['name']}] ({info['size_mm'][0]}x{info['size_mm'][1]} mm, {info['gnd_vias']} GND vias): 0 ERC | 0 DRC | 0 Parity")
+            print(
+                f"    PASS [{info['name']}] on {info['board']} ({info['size_mm'][0]}x{info['size_mm'][1]} mm, "
+                f"{info['sig_vias']} sig vias, {info['gnd_vias']} GND vias): 0 ERC | 0 DRC | 0 Parity | 0 Off-Grid"
+            )
             results.append(info)
     finally:
         if SCRATCH_DIR.exists():
             shutil.rmtree(SCRATCH_DIR)
 
-    print("\n=== ALL PYNQ_SDR KICAD 11 PROJECTS VERIFIED & EXPORTED ===")
+    print("\n=== ALL PYNQ_SDR KICAD 11 FR4 PERFBOARD PROJECTS VERIFIED & EXPORTED ===")
     for r in results:
-        print(f"  - {r['name']}: {r['size_mm'][0]}x{r['size_mm'][1]} mm, {r['gnd_vias']} GND vias")
+        print(
+            f"  - {r['name']} [{r['board']} {r['size_mm'][0]}x{r['size_mm'][1]} mm]: "
+            f"{r['sig_vias']} signal vias, {r['gnd_vias']} GND stitching vias"
+        )
 
 
 if __name__ == "__main__":

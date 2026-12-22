@@ -960,8 +960,9 @@ class KipyBoard:
         angle_deg: float = 0.0,
     ) -> FootprintInstance:
         fp = self.board.place_footprint_from_library(
-            lib_fp, position=v2(x_mm, y_mm), orientation=Angle.from_degrees(angle_deg), reference=ref
+            lib_fp, position=v2(x_mm, y_mm), orientation=Angle.from_degrees(angle_deg)
         )
+        fp.reference_field.text.value = ref
         fp.reference_field.visible = False
         fp.value_field.visible = False
         self.board.update_items([fp])
@@ -1714,11 +1715,11 @@ def verify_repo_strict() -> None:
         ("part5-crypto-nodes", "part5-crypto-nodes", [(28.0, 20.0), (170.0, 20.0)]),
     ]
     pynq_projects = [
-        ("p1-xadc", "pynq-sdr-p1-xadc"),
-        ("p1-ad9226", "pynq-sdr-p1-ad9226"),
-        ("p2-vna-tx", "pynq-sdr-p2-vna-tx"),
-        ("p2-uhf-4ghz", "pynq-sdr-p2-uhf-4ghz"),
-        ("p3-hetero-sync", "pynq-sdr-p3-hetero-sync"),
+        ("p1-xadc", "pynq-sdr-p1-xadc", [(35.79, 43.41)]),
+        ("p1-ad9226", "pynq-sdr-p1-ad9226", [(36.90, 38.25)]),
+        ("p2-vna-tx", "pynq-sdr-p2-vna-tx", [(32.93, 33.17)]),
+        ("p2-uhf-4ghz", "pynq-sdr-p2-uhf-4ghz", [(32.93, 33.17)]),
+        ("p3-hetero-sync", "pynq-sdr-p3-hetero-sync", [(35.79, 43.41)]),
     ]
 
     def _check_series(series_dir: str, proj_dirs: Sequence[str]) -> None:
@@ -1733,9 +1734,9 @@ def verify_repo_strict() -> None:
             raise RuntimeError(f"1-to-1 source mismatch in {series_dir}: sch={schs}, pcb={pcbs}, pro={pros}")
 
     _check_series("Radio_Circuits", [n for n, _, _ in rc_projects])
-    _check_series("PYNQ_SDR", [n for n, _ in pynq_projects])
+    _check_series("PYNQ_SDR", [n for n, _, _ in pynq_projects])
 
-    all_slugs = [slug for _, slug, _ in rc_projects] + [slug for _, slug in pynq_projects]
+    all_slugs = [slug for _, slug, _ in rc_projects] + [slug for _, slug, _ in pynq_projects]
     exp_docs = sorted(
         f"{slug}{suf}"
         for slug in all_slugs
@@ -1772,11 +1773,23 @@ def verify_repo_strict() -> None:
                 raise RuntimeError(f"Off-grid FR4 via in {name} at ({vx}, {vy})")
         print(f"[PASS] Radio_Circuits/{name}: 0 ERC, 0 DRC, 0 unconnected, 0 parity, 0 off-grid vias")
 
-    for name, _ in pynq_projects:
+    for name, _, origins in pynq_projects:
         sp = REPO_ROOT / "PYNQ_SDR/schematics" / name / f"{name}.kicad_sch"
         pp = REPO_ROOT / "PYNQ_SDR/schematics" / name / f"{name}.kicad_pcb"
         verify_erc_and_drc(sp, pp)
-        print(f"[PASS] PYNQ_SDR/{name}: 0 ERC, 0 DRC, 0 unconnected, 0 parity")
+        pcb_txt = pp.read_text(encoding="utf-8")
+        for m in re.finditer(r"\(via\s+.*?\(at\s+([-0-9.]+)\s+([-0-9.]+)\)", pcb_txt, flags=re.DOTALL):
+            vx, vy = float(m.group(1)), float(m.group(2))
+            ok = False
+            for ox, oy in origins:
+                rx = abs(((vx - ox) / 2.54) - round((vx - ox) / 2.54))
+                ry = abs(((vy - oy) / 2.54) - round((vy - oy) / 2.54))
+                if rx <= 1e-3 and ry <= 1e-3:
+                    ok = True
+                    break
+            if not ok:
+                raise RuntimeError(f"Off-grid FR4 via in PYNQ_SDR/{name} at ({vx}, {vy})")
+        print(f"[PASS] PYNQ_SDR/{name}: 0 ERC, 0 DRC, 0 unconnected, 0 parity, 0 off-grid vias")
 
     # Verify local links across all Markdown documents (ignoring fenced code blocks)
     fence_re = re.compile(r"```.*?```", flags=re.DOTALL)

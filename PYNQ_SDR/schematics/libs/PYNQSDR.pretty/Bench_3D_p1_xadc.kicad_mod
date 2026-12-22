@@ -1,0 +1,17 @@
+(footprint "Bench_3D_p1_xadc"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "11.0")
+	(layer "F.Cu")
+	(descr "3D lab bench scene for p1_xadc")
+	(property "Reference" "REF**" (at 0 -2.5 0) (layer "F.Fab") (uuid "888b1478-e445-501e-b0c6-d54a2dfc0530") (effects (font (size 1.1 1.1) (thickness 0.16))))
+	(property "Value" "Bench_3D_p1_xadc" (at 0 2.5 0) (layer "F.Fab") (hide yes) (uuid "44227e16-b08a-50d6-990f-ebbc3d9fa9fc") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Datasheet" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "2475efe9-fa26-5df1-912a-bc0f9e03b7eb") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Description" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "22810381-7deb-51b6-be84-d005098890db") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(attr board_only exclude_from_pos_files exclude_from_bom)
+	(model "${KIPRJMOD}/../libs/PYNQSDR.3dshapes/Bench_3D_p1_xadc.wrl"
+		(offset (xyz 0 0 0))
+		(scale (xyz 0.3937008 0.3937008 0.3937008))
+		(rotate (xyz 0 0 0))
+	)
+)

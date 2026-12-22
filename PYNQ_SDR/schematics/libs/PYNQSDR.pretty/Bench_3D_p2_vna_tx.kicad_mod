@@ -1,0 +1,17 @@
+(footprint "Bench_3D_p2_vna_tx"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "11.0")
+	(layer "F.Cu")
+	(descr "3D lab bench scene for p2_vna_tx")
+	(property "Reference" "REF**" (at 0 -2.5 0) (layer "F.Fab") (uuid "eaf2974b-6e6d-51ee-8bfd-78caf7370aa6") (effects (font (size 1.1 1.1) (thickness 0.16))))
+	(property "Value" "Bench_3D_p2_vna_tx" (at 0 2.5 0) (layer "F.Fab") (hide yes) (uuid "61ce6b4d-aaa9-5c41-a07e-d825e2f84e87") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Datasheet" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "2fd9cf63-b591-5202-a8da-9b2a89f2a534") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Description" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "5dbb4b10-2d87-5de7-b051-5faf38081bc8") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(attr board_only exclude_from_pos_files exclude_from_bom)
+	(model "${KIPRJMOD}/../libs/PYNQSDR.3dshapes/Bench_3D_p2_vna_tx.wrl"
+		(offset (xyz 0 0 0))
+		(scale (xyz 0.3937008 0.3937008 0.3937008))
+		(rotate (xyz 0 0 0))
+	)
+)

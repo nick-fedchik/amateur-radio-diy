@@ -1,0 +1,17 @@
+(footprint "Bench_3D_p2_uhf_4ghz"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "11.0")
+	(layer "F.Cu")
+	(descr "3D lab bench scene for p2_uhf_4ghz")
+	(property "Reference" "REF**" (at 0 -2.5 0) (layer "F.Fab") (uuid "8b5b5115-e1e8-57d7-bb03-167362657444") (effects (font (size 1.1 1.1) (thickness 0.16))))
+	(property "Value" "Bench_3D_p2_uhf_4ghz" (at 0 2.5 0) (layer "F.Fab") (hide yes) (uuid "b62174da-9227-5616-ad53-a0b999cb7bb7") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Datasheet" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "589a11b7-88b3-57cf-aa56-47b6607980ec") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Description" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "aa6d7841-d700-53bf-a63f-f0ebd9ef8e28") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(attr board_only exclude_from_pos_files exclude_from_bom)
+	(model "${KIPRJMOD}/../libs/PYNQSDR.3dshapes/Bench_3D_p2_uhf_4ghz.wrl"
+		(offset (xyz 0 0 0))
+		(scale (xyz 0.3937008 0.3937008 0.3937008))
+		(rotate (xyz 0 0 0))
+	)
+)

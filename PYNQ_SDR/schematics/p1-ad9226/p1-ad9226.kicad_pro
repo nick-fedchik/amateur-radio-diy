@@ -233,7 +233,7 @@
       },
       "rules": {
         "max_error": 0.005,
-        "min_clearance": 0.15,
+        "min_clearance": 0.2,
         "min_connection": 0.0,
         "min_copper_edge_clearance": 0.25,
         "min_groove_width": 0.0,
@@ -246,7 +246,7 @@
         "min_silk_line_width": 0.08,
         "min_text_height": 0.8,
         "min_through_hole_diameter": 0.3,
-        "min_track_width": 0.15,
+        "min_track_width": 0.2,
         "min_via_annular_width": 0.12,
         "min_via_diameter": 0.5,
         "solder_mask_to_copper_clearance": 0.0,
@@ -351,7 +351,7 @@
       "mpn": "",
       "net_names": "",
       "ref_des": "",
-      "sch_revision": "11.0",
+      "sch_revision": "",
       "sections": ""
     },
     "layer_pairs": [],
@@ -817,7 +817,7 @@
       {
         "filename": "p1-ad9226.kicad_sch",
         "name": "",
-        "uuid": "f1bac3b3-aa44-4529-a2ea-cd39a5f7dc0d"
+        "uuid": "2d6fce6f-daab-4605-8fc7-2d7843627d92"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "f1bac3b3-aa44-4529-a2ea-cd39a5f7dc0d",
+      "2d6fce6f-daab-4605-8fc7-2d7843627d92",
       ""
     ]
   ],

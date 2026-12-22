@@ -1,0 +1,17 @@
+(footprint "Bench_3D_p1_ad9226"
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "11.0")
+	(layer "F.Cu")
+	(descr "3D lab bench scene for p1_ad9226")
+	(property "Reference" "REF**" (at 0 -2.5 0) (layer "F.Fab") (uuid "238f5508-0dcf-5ccc-8b25-a813c77a2d81") (effects (font (size 1.1 1.1) (thickness 0.16))))
+	(property "Value" "Bench_3D_p1_ad9226" (at 0 2.5 0) (layer "F.Fab") (hide yes) (uuid "b91f4fc3-9234-52f1-a8b7-22a59a0d662d") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Datasheet" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "7426af26-5368-5983-9da8-5caf94281c3f") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(property "Description" "" (at 0 0 0) (unlocked yes) (layer "F.Fab") (hide yes) (uuid "ce9640f8-e470-5306-a2e3-a4cb3c19699a") (effects (font (size 1.0 1.0) (thickness 0.15))))
+	(attr board_only exclude_from_pos_files exclude_from_bom)
+	(model "${KIPRJMOD}/../libs/PYNQSDR.3dshapes/Bench_3D_p1_ad9226.wrl"
+		(offset (xyz 0 0 0))
+		(scale (xyz 0.3937008 0.3937008 0.3937008))
+		(rotate (xyz 0 0 0))
+	)
+)
