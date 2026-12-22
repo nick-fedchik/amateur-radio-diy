@@ -161,7 +161,8 @@ $$
 
 Нижче наведено повний, верифікований без єдиного попередження у `verilator --lint-only -Wall` та відсимульований у Icarus Verilog модуль `ddc_channel_65m.v`, готовий до включення у блок-дизайн Vivado з прямим виходом у контролер AXI DMA (канал S2MM).
 
-**Лістинг 1. Повний RTL-модуль цифрового перетворювача частоти вниз (65 MSPS → 253,9 kSPS).**
+<details>
+<summary><strong>Лістинг 1. Повний RTL-модуль цифрового перетворювача частоти вниз (65 MSPS → 253,9 kSPS).</strong></summary>
 
 ```verilog
 `timescale 1ns / 1ps
@@ -428,9 +429,12 @@ endmodule
 `default_nettype wire
 ```
 
+</details>
+
 Щоб статичний часовий аналізатор Vivado гарантовано розмістив вхідні тригери першого каскаду у периферійних комірках IOB Банку 34 та перевірив запас стійкості відносно паспортної затримки виходу даних AD9226 ($`t_{\text{OD}} = 3{,}5\ldots 7{,}0\text{ нс}`$ за інвертованого або зсунутого в MMCM такту захоплення), файл фізичних обмежень `PYNQ-Z1_C.xdc` доповнюється деклараціями нижче.
 
-**Лістинг 2. Фізичні та часові обмеження Vivado XDC для шини AD9226 на портах High-Speed Pmod JA + JB.**
+<details>
+<summary><strong>Лістинг 2. Фізичні та часові обмеження Vivado XDC для шини AD9226 на портах High-Speed Pmod JA + JB.</strong></summary>
 
 ```tcl
 # Тактовий вхід 65,000 МГц від синтезатора Si5351A CLK0 на MRCC-контакт JA[4] (U18)
@@ -461,6 +465,8 @@ set_property -dict { PACKAGE_PIN W19 IOSTANDARD LVCMOS33 IOB TRUE } [get_ports {
 set_input_delay -clock [get_clocks sys_adc_clk] -min 3.500 [get_ports { adc_raw_ob[*] adc_otr }]
 set_input_delay -clock [get_clocks sys_adc_clk] -max 7.200 [get_ports { adc_raw_ob[*] adc_otr }]
 ```
+
+</details>
 
 ---
 
