@@ -2,11 +2,11 @@
 # Bank 35 analog lines A0..A5 (VAUX1/9/5/13/6/15) and PMOD JA/JB are intentionally untouched.
 
 # Heterogeneous Orin Sync & LogicTracer Header (Part 3 Fig. 1, ChipKit outer row)
-# IO10 (T16): 1PPS 3.3 V -> 220 Ohm -> TXS0108E B2 -> A2 -> Orin Pin 31
+# IO10 (T16): 1PPS 3.3 V -> 220 Ohm -> TXS0108E B2 -> A2 -> J501 J31 pin 9
 set_property PACKAGE_PIN T16 [get_ports {pps_3v3_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {pps_3v3_out}]
 
-# IO9 (V18): WAKE_IRQ 3.3 V -> 220 Ohm -> TXS0108E B1 -> A1 -> Orin Pin 29
+# IO9 (V18): WAKE_IRQ 3.3 V -> 220 Ohm -> TXS0108E B1 -> A1 -> J501 J31 pin 7
 set_property PACKAGE_PIN V18 [get_ports {wake_3v3_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {wake_3v3_out}]
 

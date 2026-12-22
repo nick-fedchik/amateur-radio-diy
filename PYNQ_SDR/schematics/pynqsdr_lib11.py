@@ -504,13 +504,14 @@ def build_symbols() -> None:
             25.40,
             30.48,
             [
-                ("1", "RJ45_MGBE_PTP", "bidirectional", "L", 12.70),
-                ("2", "P1_1V8", "passive", "L", 7.62),
-                ("3", "P29_WAKE", "input", "L", 5.08),
-                ("4", "P31_1PPS", "input", "L", 2.54),
-                ("5", "P33_UDP", "input", "L", -2.54),
-                ("6", "P35_CFAR", "output", "L", -5.08),
-                ("7", "P39_GND", "power_in", "L", -12.70),
+                # Pin numbers follow the J501 2x5 header J31 (LAN is the eno1 RJ45)
+                ("LAN", "eno1_PTP", "bidirectional", "L", 12.70),
+                ("8", "+1V8", "passive", "L", 7.62),
+                ("7", "GPIO36_WAKE", "input", "L", 5.08),
+                ("9", "GPIO12_1PPS", "input", "L", 2.54),
+                ("3", "SDA8_UDP", "input", "L", -2.54),
+                ("5", "GPIO27_CFAR", "output", "L", -5.08),
+                ("10", "GND", "power_in", "L", -12.70),
             ],
             "",
         )
@@ -1181,32 +1182,80 @@ def _add_digilent_pynq_z1_3d(
 
 
 def _add_jetson_orin_3d(vb: VrmlBuilder, cx: float, cy: float) -> Dict[str, Tuple[float, float, float]]:
-    """Add standalone NVIDIA Jetson AGX Orin 64GB / Seeed reServer J501 carrier on bench standoffs."""
-    w_x, h_y = 92.0, 110.0
-    for sx in (-w_x / 2 + 5.0, w_x / 2 - 5.0):
-        for sy in (-h_y / 2 + 5.0, h_y / 2 - 5.0):
-            _add_standoff_3d(vb, cx + sx, cy + sy)
-    vb.add_box(cx, cy, -0.8, w_x, h_y, 1.8, CLR_ORIN_DARK, shininess=0.35)
-    # Finned dark gunmetal AGX Orin thermal hood + brushed aluminum bar
-    vb.add_box(cx + 6.0, cy - 4.0, 11.5, 64.0, 74.0, 22.5, (0.20, 0.22, 0.26), shininess=0.45)
-    for fy in range(-30, 31, 5):
-        vb.add_box(cx + 6.0, cy - 4.0 + fy, 23.4, 63.5, 1.8, 2.4, (0.28, 0.30, 0.35), shininess=0.52)
-    vb.add_box(cx + 6.0, cy + 26.0, 24.0, 64.0, 6.5, 2.0, CLR_STEEL, shininess=0.76)
-    _vrml_draw_label(vb, "JETSON ORIN", cx + 6.0, cy + 26.0, 25.1, char_h=2.5, clr=(0.12, 0.14, 0.16))
+    """Add the Seeed reServer Industrial J501 carrier (176x163 mm) with the AGX Orin module.
 
-    # 40-pin 1.8V expansion header on left edge facing SKV230 perfboard (square gold PLS posts)
-    hdr_x = cx - w_x / 2 + 5.5
-    vb.add_box(hdr_x, cy - 6.0, 1.25, 5.1, 50.8, 2.5, CLR_IC_BLACK, shininess=0.28)
-    for row_i in range(-9, 11):
-        for col_dx in (-1.27, 1.27):
-            vb.add_box(hdr_x + col_dx, cy - 6.0 + row_i * PITCH, 5.5, 0.66, 0.66, 6.2, (0.95, 0.79, 0.20), shininess=0.82)
-    # 10GbE / GbE RJ45 jack at top edge
-    rj45_x, rj45_y = cx - 20.0, cy + h_y / 2 - 8.5
-    vb.add_box(rj45_x, rj45_y, 6.8, 16.5, 21.0, 13.5, CLR_STEEL, shininess=0.72)
-    return {
-        "gpio40": (hdr_x - 1.27, cy - 6.0, 8.5),
-        "rj45": (rj45_x, rj45_y + 10.5, 7.5),
-    }
+    Positions follow the Seeed front-view drawing; the board is rotated 180 deg on the
+    bench so that the RJ45 jacks and header J31 face the PYNQ-Z1 and the perfboard.
+    """
+    w_x, h_y = 176.0, 163.0
+
+    def at(x: float, y: float) -> Tuple[float, float]:
+        # (x, y) are front-view millimetres from the board centre, Y up
+        return cx - x, cy - y
+
+    def part(x: float, y: float, z: float, sx: float, sy: float, sz: float, clr, shin: float = 0.35) -> None:
+        px, py = at(x, y)
+        vb.add_box(px, py, z, sx, sy, sz, clr, shininess=shin)
+
+    for sx in (-w_x / 2 + 6.0, w_x / 2 - 6.0):
+        for sy in (-h_y / 2 + 14.0, h_y / 2 - 14.0):
+            _add_standoff_3d(vb, cx + sx, cy + sy)
+    # Chamfered corners: two overlapping slabs
+    vb.add_box(cx, cy, -0.8, w_x, h_y - 20.0, 1.8, CLR_ORIN_DARK, shininess=0.35)
+    vb.add_box(cx, cy, -0.8, w_x - 20.0, h_y, 1.8, CLR_ORIN_DARK, shininess=0.35)
+
+    # AGX Orin module (100x87 mm) with finned heatsink and fan
+    part(1.7, 9.0, 8.0, 100.0, 87.0, 12.0, (0.20, 0.22, 0.26), 0.45)
+    for k in range(-8, 9):
+        part(1.7 + k * 5.6, 9.0, 18.0, 1.8, 84.0, 8.0, (0.28, 0.30, 0.35), 0.52)
+    fx, fy = at(1.7, 9.0)
+    vb.add_cylinder_z(fx, fy, 22.0, 23.0, 30.0, (0.10, 0.11, 0.13), shininess=0.25)
+    vb.add_cylinder_z(fx, fy, 23.0, 23.8, 11.0, CLR_STEEL, shininess=0.70)
+    lx, ly = at(1.7, -28.0)
+    _vrml_draw_label(vb, "JETSON AGX ORIN", lx, ly, 22.2, char_h=3.0, clr=(0.92, 0.94, 0.96))
+
+    # DI/DO/CAN terminal block J25, HDMI, USB-A, reset/recovery buttons
+    part(-41.0, 78.0, 6.0, 39.0, 11.0, 12.0, CLR_TERM_GREEN)
+    for k in range(10):
+        px, py = at(-58.0 + k * 3.81, 78.0)
+        vb.add_cylinder_z(px, py, 12.0, 12.4, 1.2, CLR_STEEL, shininess=0.72)
+    part(-14.0, 73.0, 3.4, 6.0, 20.0, 6.5, CLR_STEEL, 0.70)
+    part(1.0, 73.0, 7.8, 14.0, 17.0, 15.6, CLR_STEEL, 0.70)
+    part(16.5, 71.0, 3.8, 6.5, 22.0, 7.4, CLR_STEEL, 0.70)
+    for bx in (53.0, 62.0):
+        part(bx, 74.0, 3.0, 6.0, 8.0, 6.0, CLR_STEEL, 0.70)
+    # M.2 Key-M, RTC coin cell, RS232/485 box header, mode switch, right-angle header
+    part(-76.0, 50.0, 2.0, 22.0, 6.5, 3.5, CLR_IC_BLACK, 0.28)
+    px, py = at(75.0, 41.0)
+    vb.add_cylinder_z(px, py, 0.0, 4.0, 8.0, CLR_STEEL, shininess=0.75)
+    part(64.0, 23.0, 4.0, 6.0, 19.0, 8.0, CLR_IC_BLACK, 0.28)
+    part(81.0, 21.0, 4.0, 10.0, 11.0, 8.0, CLR_STEEL, 0.55)
+    part(80.0, 0.0, 2.5, 14.0, 23.0, 4.5, CLR_IC_BLACK, 0.28)
+    # Bottom edge: audio jacks, two RJ45, 12-36 V power terminal, capacitors
+    for ax in (-52.0, -43.0):
+        part(ax, -76.0, 5.0, 7.5, 15.0, 10.0, CLR_IC_BLACK, 0.30)
+    part(10.0, -73.0, 6.8, 16.0, 21.0, 13.5, CLR_STEEL, 0.72)
+    part(30.0, -67.0, 8.0, 17.0, 32.0, 16.0, CLR_STEEL, 0.72)
+    part(56.5, -78.0, 5.5, 20.0, 12.0, 11.0, CLR_TERM_GREEN)
+    for cap_x in (50.0, 61.5):
+        px, py = at(cap_x, -65.0)
+        vb.add_cylinder_z(px, py, 0.0, 9.0, 5.0, CLR_STEEL, shininess=0.70)
+    _vrml_draw_label(vb, "RESERVER J501", cx + 58.0, cy - 30.0, 0.16, char_h=2.6, clr=(0.97, 0.97, 0.98))
+
+    # J31: 2x5 2.54 mm header (columns along X, odd pins in one row)
+    j31_x, j31_y = at(-12.5, -51.0)
+    vb.add_box(j31_x, j31_y, 1.25, 12.7, 5.1, 2.5, CLR_IC_BLACK, shininess=0.28)
+    anchors: Dict[str, Tuple[float, float, float]] = {}
+    for pin in range(1, 11):
+        px = j31_x + ((pin - 1) // 2 - 2) * PITCH
+        py = j31_y + (1.27 if pin % 2 else -1.27)
+        _add_pls_pin_3d(vb, px, py)
+        anchors[f"j31_{pin}"] = (px, py, 8.5)
+    _vrml_draw_label(vb, "J31", j31_x + 14.0, j31_y, 0.16, char_h=4.0, clr=(0.98, 0.98, 0.98))
+
+    rj45_x, rj45_y = at(10.0, -73.0)
+    anchors["rj45"] = (rj45_x, rj45_y + 10.5, 7.5)
+    return anchors
 
 
 def _add_rp2040_tracer_3d(vb: VrmlBuilder, cx: float, cy: float) -> Tuple[float, float, float]:
@@ -1347,15 +1396,15 @@ def make_bench_3d_fp(
     else:
         # Part 3 Heterogeneous Bench: PYNQ-Z1 on LEFT, SKV230 in CENTER, Jetson AGX Orin on RIGHT, RP2040 in FRONT
         pynq_cx = x_left_rel - 22.0 - 43.5
-        orin_cx = x_right_rel + 22.0 + 46.0
+        orin_cx = x_right_rel + 22.0 + 88.0
         rp_cx = 0.5 * (x_left_rel + x_right_rel)
         rp_cy = -(ey2 - oy) - 22.0
         _add_bench_cutting_mat_3d(
             vb,
             pynq_cx - 48.0,
-            orin_cx + 50.0,
-            min(rp_cy - 14.0, cy_rel_vrml + 4.0 - 63.0) - 6.0,
-            cy_rel_vrml + 4.0 + 78.0,
+            orin_cx + 92.0,
+            min(rp_cy - 14.0, cy_rel_vrml + 4.0 - 81.5) - 6.0,
+            cy_rel_vrml + 4.0 + 102.0,
         )
         pynq_Anch = _add_digilent_pynq_z1_3d(vb, pynq_cx, cy_rel_vrml + 4.0, pmod_left=False)
         for k, v in pynq_Anch.items():
@@ -1374,7 +1423,7 @@ def make_bench_3d_fp(
         for s in range(21):
             t = s / 20.0
             x = p_eth1[0] + (p_eth2[0] - p_eth1[0]) * t
-            y = p_eth1[1] + 10.0 + 18.0 * math.sin(math.pi * t)
+            y = p_eth1[1] + 10.0 + (p_eth2[1] - p_eth1[1]) * t + 18.0 * math.sin(math.pi * t)
             z = p_eth1[2] + 12.0 * math.sin(math.pi * t)
             eth_pts.append((x, y, z))
         vb.add_polyline(eth_pts, 2.25, (0.14, 0.42, 0.86), shininess=0.48)

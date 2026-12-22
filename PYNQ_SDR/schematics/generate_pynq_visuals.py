@@ -317,14 +317,14 @@ def build_p3_latency_budget():
 
     ch0 = pulse(t, 0.000, 1.450)                      # RF Envelope detect on PYNQ P14
     ch1 = pulse(t, 1.008, 1.032)                      # AXIS TLAST (256 IQ samples @ 253.9 kSPS = 1.008 ms)
-    ch2 = pulse(t, 1.145, 1.195)                      # Orin recvmmsg zero-copy wake strobe (Pin 33)
-    ch3 = pulse(t, 1.642, 1.880)                      # Orin cuFFT + 2D CA-CFAR + TensorRT FP16 alarm (Pin 35)
+    ch2 = pulse(t, 1.145, 1.195)                      # Orin recvmmsg zero-copy UDP strobe
+    ch3 = pulse(t, 1.642, 1.880)                      # Orin cuFFT + 2D CA-CFAR + TensorRT FP16 alarm (J31 pin 5)
 
     traces = [
         (ch0, 3.3, "#dc2626", "CH0: PYNQ P14 (детектор РЧ-імпульсу)"),
         (ch1, 2.2, "#d97706", "CH1: PYNQ R17 (AXI-Stream TLAST, кадр 256 відл.)"),
-        (ch2, 1.1, "#0284c7", "CH2: Orin Pin 33 (прийом UDP recvmmsg у LPDDR5)"),
-        (ch3, 0.0, "#059669", "CH3: Orin Pin 35 (cuFFT + CA-CFAR + TensorRT FP16)"),
+        (ch2, 1.1, "#0284c7", "CH2: Orin J31 (прийом UDP recvmmsg у LPDDR5)"),
+        (ch3, 0.0, "#059669", "CH3: J31 pin 5 (cuFFT + CA-CFAR + TensorRT FP16)"),
     ]
     for sig, y0, col, lbl in traces:
         ax1.plot(t, y0 + 0.72 * sig, color=col, lw=1.85)
@@ -347,8 +347,8 @@ def build_p3_latency_budget():
     ax1.set_xlim(-0.16, 1.98)
     ax1.set_ylim(-0.75, 4.95)
     ax1.set_yticks([])
-    ax1.set_xlabel("Фізичний час на лініях LogicTracer (роздільна здатність 10 нс), мс")
-    ax1.set_title("а) Осцилограма 4-канального логічного аналізатора (100 МГц)")
+    ax1.set_xlabel("Час від РЧ-фронту, мс (розрахунок, не вимірювання)")
+    ax1.set_title("а) Проєктна часова діаграма контрольних точок")
 
     # Panel B: Stacked Latency & p99 Jitter Across 3 SDR Topologies
     archs = [
@@ -374,8 +374,8 @@ def build_p3_latency_budget():
     ax2.set_yticks(y_pos)
     ax2.set_yticklabels(archs, fontsize=8.0, fontweight="bold")
     ax2.set_xlim(0, 25.8)
-    ax2.set_xlabel("Середня наскрізна затримка реакції, мс")
-    ax2.set_title("б) Порівняння затримки та детермінізму трьох топологій")
+    ax2.set_xlabel("Оцінка наскрізної затримки реакції, мс")
+    ax2.set_title("б) Проєктна оцінка трьох топологій")
     ax2.legend(loc="upper right", fontsize=7.5, framealpha=0.95)
 
     fig.tight_layout(pad=1.15)

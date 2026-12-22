@@ -1466,13 +1466,13 @@ def build_p3_hetero_sync() -> Dict:
             (hole(1, 10), "pynq_ck_low", 2, W_PUR, 15.0),
             (hole(1, 11), "pynq_ck_low", 3, W_BLU, 14.0),
             (hole(1, 12), "pynq_j4_pwr", 3, W_BLK, 13.0),
-            # Right `J2` -> standalone Jetson AGX Orin 64GB 40-pin 1.8V header
-            (hole(24, 5), "orin_gpio40", 0, W_ORG, 14.5),
-            (hole(24, 6), "orin_gpio40", 1, W_YEL, 16.5),
-            (hole(24, 7), "orin_gpio40", 2, W_GRN, 17.5),
-            (hole(24, 8), "orin_gpio40", 3, W_CYN, 18.5),
-            (hole(24, 9), "orin_gpio40", 4, W_PUR, 16.0),
-            (hole(24, 10), "orin_gpio40", 5, W_BLK, 13.5),
+            # Right `J2` -> reServer J501 header J31 (1.8V on pin 8, GND on pin 10)
+            (hole(24, 5), "orin_j31_8", 2, W_RED, 24.0),
+            (hole(24, 6), "orin_j31_7", 2, W_YEL, 26.0),
+            (hole(24, 7), "orin_j31_9", 2, W_GRN, 28.0),
+            (hole(24, 8), "orin_j31_3", 2, W_CYN, 30.0),
+            (hole(24, 9), "orin_j31_5", 2, W_PUR, 25.0),
+            (hole(24, 10), "orin_j31_10", 2, W_BLK, 22.0),
             # Bottom `J3` -> standalone Waveshare RP2040-Zero LogicTracer
             (hole(10, 18), "rp2040_hdr", 0, W_PUR, 11.0),
             (hole(11, 18), "rp2040_hdr", 1, W_BLU, 11.8),
@@ -1494,19 +1494,19 @@ def build_p3_hetero_sync() -> Dict:
         sch.section_box(12, 8, 286, 23, "Прямий екранований кабель Cat6a 1000BASE-T (апаратна синхронізація IEEE 1588 PTPv2)")
         sch.section_box(12, 30, 68, 146, "Штатна Digilent PYNQ-Z1")
         sch.section_box(74, 27, 215, 178, "Макетна плата FR4 SKV230 (50x70 мм, 24x18): міст 3,3 В <-> 1,8 В (TXS0108E на SKV442)")
-        sch.section_box(222, 30, 286, 124, "NVIDIA Jetson AGX Orin 64GB")
+        sch.section_box(222, 30, 286, 124, "reServer J501: AGX Orin, роз'єм J31")
         sch.section_box(222, 130, 286, 178, "RP2040 LogicTracer")
 
         # Direct IEEE 1588 PTPv2 Gigabit Ethernet link routed cleanly via inter-box corridors (`x=71.12` and `x=218.44`)
         u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_SYNC", "U1", "Digilent_PYNQ-Z1", g(35.56), g(88.90), exclude_board=True, ref_off=(0, -18.5), val_off=(0, 18.5))
-        u3 = sch.place("PYNQSDR:Jetson_AGX_Orin_64GB", "U3", "Jetson_AGX_Orin_64G", g(259.08), g(78.74), exclude_board=True, ref_off=(0, -18.5), val_off=(0, 18.5))
+        u3 = sch.place("PYNQSDR:Jetson_AGX_Orin_64GB", "U3", "reServer_J501_J31", g(259.08), g(78.74), exclude_board=True, ref_off=(0, -18.5), val_off=(0, 18.5))
         u4 = sch.place("PYNQSDR:RP2040_LogicTracer", "U4", "RP2040_LogicTracer", g(259.08), g(154.94), exclude_board=True, ref_off=(0, -10.5), val_off=(0, 10.5))
 
         sch.wire_mm(u1["1"].x / 1e6, u1["1"].y / 1e6, 71.12, u1["1"].y / 1e6)
         sch.wire_mm(71.12, u1["1"].y / 1e6, 71.12, 17.78)
         sch.wire_mm(71.12, 17.78, 218.44, 17.78)
-        sch.wire_mm(218.44, 17.78, 218.44, u3["1"].y / 1e6)
-        sch.wire_mm(218.44, u3["1"].y / 1e6, u3["1"].x / 1e6, u3["1"].y / 1e6)
+        sch.wire_mm(218.44, 17.78, 218.44, u3["LAN"].y / 1e6)
+        sch.wire_mm(218.44, u3["LAN"].y / 1e6, u3["LAN"].x / 1e6, u3["LAN"].y / 1e6)
         sch.label_mm("CAT6A_1000BASE_T_PTP", 132.08, 17.78, angle_deg=0.0, size_mm=1.05)
 
         # Left `J1` (`PLS_1x08`), Center `U2` (`TXS0108E` on `SKV442`), Right `J2` (`PLS_1x06`), Bottom `J3` (`PLS_1x05`)
@@ -1530,15 +1530,15 @@ def build_p3_hetero_sync() -> Dict:
         stub_gnd(sch, u1["9"], "R", 2.54)
 
         orin_map = [
-            ("1", "2", "+1V8_IN"),
-            ("2", "3", "P29_WAKE"),
-            ("3", "4", "P31_1PPS"),
-            ("4", "5", "P33_UDP"),
-            ("5", "6", "P35_CFAR"),
+            ("1", "8", "+1V8_IN"),
+            ("2", "7", "J31_7_WAKE"),
+            ("3", "9", "J31_9_1PPS"),
+            ("4", "3", "J31_3_UDP"),
+            ("5", "5", "J31_5_CFAR"),
         ]
         for jp, up, nname in orin_map:
             stub_label(sch, u3[up], nname, "L", 3.81)
-        stub_gnd(sch, u3["7"], "L", 2.54)
+        stub_gnd(sch, u3["10"], "L", 2.54)
 
         for pnum, nname in (("1", "GP2_ENV"), ("2", "GP3_TLAST"), ("3", "GP4_UDP"), ("4", "GP5_CFAR")):
             stub_label(sch, u4[pnum], nname, "L", 3.81)
@@ -1641,10 +1641,10 @@ def build_p3_hetero_sync() -> Dict:
 
         for (r_elem, u2_pin, jp, jvx, sig_net), vx in zip(
             (
-                (r5, "8", "2", None, "P29_WAKE"),
-                (r6, "9", "3", 189.23, "P31_1PPS"),
-                (r7, "10", "4", 191.77, "P33_UDP"),
-                (r8, "11", "5", 194.31, "P35_CFAR"),
+                (r5, "8", "2", None, "J31_7_WAKE"),
+                (r6, "9", "3", 189.23, "J31_9_1PPS"),
+                (r7, "10", "4", 191.77, "J31_3_UDP"),
+                (r8, "11", "5", 194.31, "J31_5_CFAR"),
             ),
             (161.29, 162.56, 163.83, 165.10),
         ):
@@ -1724,7 +1724,7 @@ def build_p3_hetero_sync() -> Dict:
 
         pf.commit_and_index()
         pf.route_all_nets(
-            priority_clk_nets=["IO10_1PPS", "P31_1PPS", "IO9_WAKE", "P29_WAKE"],
+            priority_clk_nets=["IO10_1PPS", "J31_9_1PPS", "IO9_WAKE", "J31_7_WAKE"],
             power_nets=["+3V3_IN", "+1V8_IN", "+1V8_FILT"],
         )
         n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()

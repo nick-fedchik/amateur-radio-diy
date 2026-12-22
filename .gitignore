@@ -10,6 +10,7 @@ __pycache__/
 fp-info-cache
 *-erc.rpt
 *.pdf
+!docs/kicad11/*.pdf
 
 # HDL / C / CUDA / TensorRT / Kernel build outputs
 *.vvp

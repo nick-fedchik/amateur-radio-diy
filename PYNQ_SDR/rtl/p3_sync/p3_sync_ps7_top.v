@@ -8,8 +8,8 @@
  *   - Connects PS7 M_AXI_GP0 (0x4000_0000) via `pynq_sdr_ring_ctrl_bridge` ("SDR1" 0x53445231,
  *     SUBCORE_ID16 = 0x5359 "SY") so Yocto Linux 7.3.7 PREEMPT_RT `pynq-sdr-ring.ko` binds natively
  *   - Drives cold-check-safe 3.3 V test strobes:
- *       * `pps_3v3_out`    (T16 / IO10) -> 220 Ohm -> TXS0108E B2 -> A2 -> Orin Pin 31
- *       * `wake_3v3_out`   (V18 / IO9)  -> 220 Ohm -> TXS0108E B1 -> A1 -> Orin Pin 29
+ *       * `pps_3v3_out`    (T16 / IO10) -> 220 Ohm -> TXS0108E B2 -> A2 -> J501 J31 pin 9
+ *       * `wake_3v3_out`   (V18 / IO9)  -> 220 Ohm -> TXS0108E B1 -> A1 -> J501 J31 pin 7
  *       * `tracer_ref_out` (R17 / IO11) -> RP2040 LogicTracer reference channel
  *   - Measures hardware round-trip latency on optional return loopback `cfar_hit_in` (U17 / IO7)
  */

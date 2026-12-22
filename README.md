@@ -29,7 +29,7 @@
 - **[Архітектурне мемо та розподіл виводів комплексу PYNQ-Z1 + Jetson AGX Orin 64GB](PYNQ_SDR/DOU-DIY-SDR-PYNQ-Z1-Architecture-Memo-UA.md)**
 - **[Частина 1. Ревізія PYNQ-Z1, синхронний Dual-SAR XADC, пряме оцифрування КХ 65 MSPS на AD9226 та синтез багатокаскадного DDC у Verilog](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md)**
 - **[Частина 2. Когерентний векторний аналізатор антен (VNA) із деембедингом SOL та НВЧ-тракт 50 МГц – 4,4 ГГц із підвибіркою високої ПЧ 78,0 МГц у третій зоні Найквіста](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md)**
-- **[Частина 3. Гетерогенний комплекс PYNQ-Z1 + NVIDIA Jetson AGX Orin: узгодження 3,3/1,8 В (TXS0108E), синхронізація IEEE 1588 PTPv2, Zero-Copy LPDDR5, детектор 2D CA-CFAR і класифікація модуляцій за 1,64 мс](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md)**
+- **[Частина 3. Гетерогенний комплекс PYNQ-Z1 + NVIDIA Jetson AGX Orin: узгодження 3,3/1,8 В (TXS0108E), синхронізація IEEE 1588 PTPv2, Zero-Copy LPDDR5, детектор 2D CA-CFAR і класифікація модуляцій](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md)**
 - **[`PYNQ_SDR/schematics/`](PYNQ_SDR/schematics/)** — 5 проєктів принципових і монтажних схем у KiCad 11 (`.kicad_sch` + `.kicad_pcb`), де штатна плата Digilent PYNQ-Z1 стикується з допоміжними вузлами на типових двосторонніх макетних платах зі склотекстоліту FR4 із кроком 2,54 мм (SKV230 50 × 70 мм, SKV232 70 × 90 мм, SKV173 80 × 120 мм та перехідники під SMD-корпуси NPN476, SKV484, SKV442; суцільний полігон землі, 0 перехідних отворів поза сіткою отворів макетки), бібліотеки `PYNQSDR.kicad_sym` і `PYNQSDR.pretty` та генератор `build_pynqsdr_kipy11.py`.
 
 ---
