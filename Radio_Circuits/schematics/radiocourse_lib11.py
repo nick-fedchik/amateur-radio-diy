@@ -1082,6 +1082,13 @@ def _build_ic_and_module_fps() -> None:
     write_mod_file11(PRETTY_DIR, fp_e22, "Ebyte E22-900M22S SX1262 LoRa module on 2.54mm adapter", pads, [f"{fp_e22}.wrl"], SHAPES_REL, NS, extra_graphics=gfx)
 
 
+def _add_pls_pin_3d(vb: VrmlBuilder, px: float, py: float) -> None:
+    """Standard 2.54 mm PLS pin header post: 2.5 mm black insulator base + 0.64 mm square gold post with chamfered tip."""
+    vb.add_box(px, py, 2.2, 2.5, 2.5, 2.5, CLR_IC_BLACK, shininess=0.25)
+    vb.add_box(px, py, 3.2, 0.64, 0.64, 8.8, CLR_GOLD, specular=(0.72, 0.62, 0.25), shininess=0.78)
+    vb.add_box(px, py, 7.72, 0.44, 0.44, 0.26, CLR_GOLD, specular=(0.72, 0.62, 0.25), shininess=0.78)
+
+
 def _build_perimeter_connectors() -> None:
     # 1. 2-pin 2.54 mm Perimeter Power/Speaker/Antenna Entry Header (Vertical & Horizontal)
     for vertical in (True, False):
@@ -1090,19 +1097,16 @@ def _build_perimeter_connectors() -> None:
         fp_name = f"PinHeader_1x02_{'V' if vertical else 'H'}"
         vb = VrmlBuilder()
         for px, py in ((0.0, 0.0), (dx, -dy)):
-            vb.add_box(px, py, 2.2, 2.5, 2.5, 2.5, CLR_IC_BLACK, shininess=0.25)
-            vb.add_cylinder_z(px, py, -1.2, 7.6, 0.32, CLR_GOLD, shininess=0.75)
+            _add_pls_pin_3d(vb, px, py)
         vb.save(SHAPES_DIR / f"{fp_name}.wrl")
         gfx = fp_rect_dual_fab(-1.27, -1.27, dx + 1.27, dy + 1.27, NS, fp_name)
         pads = [tht_pad11("1", 0.0, 0.0, NS, shape="rect"), tht_pad11("2", dx, dy, NS)]
         write_mod_file11(PRETTY_DIR, fp_name, "2-pin 2.54mm perimeter header", pads, [f"{fp_name}.wrl"], SHAPES_REL, NS, extra_graphics=gfx)
 
-    # 2. 1-pin 2.54 mm Perimeter TestPoint / Antenna Post
+    # 2. 1-pin 2.54 mm Perimeter TestPoint / Antenna Post (PLS-1)
     fp_tp = "PinHeader_1x01_Post"
     vb = VrmlBuilder()
-    vb.add_cylinder_z(0.0, 0.0, -1.2, 2.6, 0.30, CLR_TIN)
-    vb.add_cylinder_z(0.0, 0.0, 0.4, 3.0, 0.95, (0.86, 0.18, 0.14), shininess=0.4)
-    vb.add_torus_z(0.0, 0.0, 4.1, 1.0, 0.25, CLR_GOLD, shininess=0.75, n_seg=18)
+    _add_pls_pin_3d(vb, 0.0, 0.0)
     vb.save(SHAPES_DIR / f"{fp_tp}.wrl")
     gfx = fp_circle_dual_fab(0.0, 0.0, 1.2, NS, fp_tp)
     write_mod_file11(PRETTY_DIR, fp_tp, "1-pin 2.54mm test/antenna post", [tht_pad11("1", 0.0, 0.0, NS)], [f"{fp_tp}.wrl"], SHAPES_REL, NS, extra_graphics=gfx)
