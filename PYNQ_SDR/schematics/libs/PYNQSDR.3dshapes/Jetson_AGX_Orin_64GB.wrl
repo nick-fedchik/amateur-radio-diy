@@ -1,0 +1,65 @@
+#VRML V2.0 utf8
+Transform { translation 0.000 0.000 4.000 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.180 0.200 0.230 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.350 } }
+    geometry Box { size 44.000 48.000 2.200 } }
+] }
+Transform { translation 2.000 0.000 11.000 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.220 0.240 0.280 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.480 } }
+    geometry Box { size 34.000 38.000 11.500 } }
+] }
+Transform { translation 2.000 -15.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 -12.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 -9.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 -6.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 -3.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 0.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 3.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 6.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 9.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 12.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 15.000 17.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.300 0.320 0.360 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.550 } }
+    geometry Box { size 33.500 1.200 1.400 } }
+] }
+Transform { translation 2.000 16.500 17.500 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.780 0.800 0.840 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.720 } }
+    geometry Box { size 34.000 3.200 1.500 } }
+] }
+Transform { translation -18.500 6.000 6.800 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.120 0.130 0.150 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.300 } }
+    geometry Box { size 4.500 22.000 5.000 } }
+] }
+Transform { translation -15.500 -14.000 9.200 children [
+  Shape { appearance Appearance { material Material { diffuseColor 0.740 0.770 0.810 specularColor 0.250 0.250 0.250 ambientIntensity 0.250 shininess 0.680 } }
+    geometry Box { size 13.000 14.000 9.500 } }
+] }

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Generate all 300-DPI technical figures, KiCad 10 schematics, and breadboard visuals for Part 5."""
+"""Generate 300-DPI mathematical, cryptographic, and protocol figures for Part 5:
+  - Fig 1: part5-zerotrust-pki-architecture.png (Ed25519 offline CA, X25519 ECDH, HKDF-SHA256)
+  - Fig 2: part5-aead-frame-antireplay.png (ChaCha20-Poly1305 AEAD envelope, anti-replay window, ZEROIZE)
+"""
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import matplotlib
@@ -11,29 +13,7 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-
-from kicad_builder import KiCadSchematic, IMG_DIR, build_radiocourse_lib  # noqa: E402
-from breadboard_kit import (  # noqa: E402
-    COL_X,
-    xy,
-    draw_breadboard_base,
-    draw_pico2w_board,
-    draw_wire,
-    draw_axial_part,
-    draw_ceramic_cap,
-    draw_electrolytic_cap,
-    draw_led,
-    draw_schottky,
-    draw_testpoint,
-    callout,
-)
-from generate_part4_visuals import (  # noqa: E402
-    add_lora_node_block,
-    draw_tactile_button,
-    draw_e22_ravine_adapter,
-    draw_e22_side_adapter,
-)
+IMG_DIR = HERE.parent / "img"
 
 plt.rcParams["font.sans-serif"] = ["DejaVu Sans"]
 plt.rcParams["axes.unicode_minus"] = False
@@ -232,238 +212,13 @@ def gen_fig2_aead_antireplay_rp2350():
 
     fig.tight_layout(pad=0.8)
     out = IMG_DIR / "part5-aead-frame-antireplay.png"
-    fig.savefig(out, dpi=300)
-    plt.close(fig)
-    print(f"[OK] Saved {out}")
-
-
-# ==============================================================================
-# FIGURE 3: KiCad 10 Schematic — Two-Node Zero-Trust Cryptographic Gateway
-# ==============================================================================
-def gen_fig3_crypto_nodes_schematic():
-    sch = KiCadSchematic("part5-crypto-nodes-schematic", paper="A3")
-    # Node A: Authenticated Sender + 3-Vector Security Injector (Valid / Tampered / Replay)
-    add_lora_node_block(
-        sch,
-        tag="A",
-        cy=66.04,
-        u_pico_ref="U1",
-        u_pico_val="Pico 2 WH — Вузол А (Шифрувальник + Тест атак)",
-        u_lora_ref="U2",
-        vd_ref="VD1",
-        hl_pass_ref="HL1",
-        hl_fail_ref="HL2",
-        r_pass_ref="R1",
-        r_fail_ref="R2",
-        sb_ref="SB1",
-        c_bulk_ref="C1",
-        c_dec_ref="C2",
-        wa_ref="WA1",
-        vcc_net="VCC",
-        v33_net="+3V3",
-        gnd_net="GND1",
-        include_audio=False,
-        add_pwr_flags=True,
-        pass_label="Зелений (AEAD TX)",
-        fail_label="Жовтий (Тест атаки)",
-        sb_label="СЕРІЯ 3 КАДРІВ (GP6)",
-    )
-    # Node B: Zero-Trust Verifier + Anti-Replay + Hardware ZEROIZE/EMCON + PAM8403
-    add_lora_node_block(
-        sch,
-        tag="B",
-        cy=152.40,
-        u_pico_ref="U3",
-        u_pico_val="Pico 2 WH — Вузол Б (Шлюз нульової довіри)",
-        u_lora_ref="U4",
-        vd_ref="VD2",
-        hl_pass_ref="HL3",
-        hl_fail_ref="HL4",
-        r_pass_ref="R3",
-        r_fail_ref="R4",
-        sb_ref="SB2",
-        c_bulk_ref="C3",
-        c_dec_ref="C4",
-        wa_ref="WA2",
-        vcc_net="VDD",
-        v33_net="+3.3V",
-        gnd_net="GND2",
-        include_audio=True,
-        add_pwr_flags=True,
-        pass_label="Зелений (PASS)",
-        fail_label="Червоний (REJECT/ZERO)",
-        sb_label="ZEROIZE + EMCON (GP6)",
-    )
-    sch.export_and_verify("part5-crypto-nodes", "part5-crypto-nodes-schematic")
-
-
-# ==============================================================================
-# FIGURE 4: Breadboard — Node A (Crypto Sender & 3-Vector Security Tester on BB-801)
-# ==============================================================================
-def gen_fig4_node_a_crypto_bb801():
-    fig, ax = plt.subplots(figsize=(14.2, 10.6), dpi=300)
-    active = [
-        (2, "R"), (3, "L"), (4, "L"), (5, "L"), (5, "R"), (8, "R"), (9, "L"),
-        (12, "R"), (14, "R"), (15, "R"), (16, "R"), (17, "L"), (17, "R"),
-        (18, "R"), (19, "L"), (19, "R"), (20, "R"),
-        (23, "L"), (25, "L"), (27, "L"), (29, "L"),
-    ]
-    draw_breadboard_base(ax, 30, active, show_split_rail_jumpers=False)
-    draw_pico2w_board(ax, top_row=1)
-
-    draw_wire(ax, xy("-L", 2), xy("-R", 2), "#1E293B", bend=0.55)
-    draw_wire(ax, xy("a", 3), xy("-L", 3), "#1E293B")
-    draw_wire(ax, xy("i", 18), xy("-R", 17), "#1E293B")
-    draw_wire(ax, xy("i", 5), xy("+R", 5), "#DC2626")
-    draw_schottky(ax, xy("+L", 2), xy("a", 2))
-    draw_wire(ax, xy("b", 2), xy("j", 2), "#DC2626", bend=0.65)
-    draw_electrolytic_cap(ax, xy("+R", 27), xy("-R", 27))
-    draw_ceramic_cap(ax, xy("+R", 29), xy("-R", 29), facecolor="#F59E0B")
-
-    draw_wire(ax, xy("b", 4), xy("b", 23), "#16A34A", bend_x=-0.55)
-    draw_axial_part(ax, xy("d", 23), xy("d", 25), body_color="#FDE68A")
-    draw_led(ax, xy("b", 25), xy("-L", 25), "#22C55E")
-
-    draw_wire(ax, xy("a", 5), xy("a", 27), "#EAB308", bend_x=-0.75)
-    draw_axial_part(ax, xy("d", 27), xy("d", 29), body_color="#FDE68A")
-    draw_led(ax, xy("b", 29), xy("-L", 29), "#FACC15")
-
-    draw_tactile_button(ax, xy("c", 9), xy("-L", 9), label="SB1")
-
-    draw_e22_side_adapter(ax, "U2", top_row=21)
-    draw_wire(ax, xy("+R", 21), (15.4, -21.0), "#DC2626")
-    draw_wire(ax, xy("-R", 22), (15.4, -21.8), "#1E293B")
-    draw_wire(ax, xy("j", 19), (15.4, -22.6), "#FFFFFF", bend=-0.35)
-    draw_wire(ax, xy("j", 17), (15.4, -23.4), "#2563EB", bend=-0.35)
-    draw_wire(ax, xy("j", 16), (15.4, -24.2), "#16A34A", bend=-0.35)
-    draw_wire(ax, xy("j", 20), (15.4, -25.0), "#EAB308", bend=-0.35)
-    draw_wire(ax, xy("i", 15), (15.4, -25.8), "#A855F7", bend=-0.3)
-    draw_wire(ax, xy("i", 14), (15.4, -26.6), "#EC4899", bend=-0.3)
-    draw_wire(ax, xy("i", 12), (15.4, -27.4), "#94A3B8", bend=-0.3)
-    draw_wire(ax, xy("b", 19), (15.4, -28.2), "#06B6D4", bend=-1.2)
-    draw_wire(ax, xy("b", 17), (15.4, -29.0), "#F97316", bend=-1.4)
-
-    callout(ax, xy("c", 9), (-8.6, -8.5),
-            "Кнопка SB1 (GP6 → GND):\nпослідовно випромінює в ефір\n3 кадри перевірки безпеки:\n[1] чинний ChaCha20-Poly1305,\n[2] кадр із 1 пошкодженим бітом,\n[3] повтор (Replay) кадру №1!",
-            fc="#EFF6FF", ec="#2563EB")
-    callout(ax, xy("b", 25), (-8.6, -24.5),
-            "HL1 (зелений, GP2): запечатано\nчинний конверт (TRNG + AEAD);\nHL2 (жовтий, GP3): інжекція\nконтрольної атаки в радіоефір",
-            fc="#F0FDF4", ec="#16A34A")
-    callout(ax, xy("+R", 27), (15.2, -5.5),
-            "100% сумісність із Вузлом А\nчетвертої статті: жодного\nдроту перетикати не треба!\n(Шина +R = строго +3,30 В)",
-            fc="#FFFBEB", ec="#D97706")
-
-    ax.set_xlim(-14.2, 25.4)
-    ax.set_ylim(-32.4, 2.2)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    fig.tight_layout(pad=0.3)
-    out = IMG_DIR / "part5-node-a-crypto-bb801.png"
-    fig.savefig(out, dpi=300)
-    plt.close(fig)
-    print(f"[OK] Saved {out}")
-
-
-# ==============================================================================
-# FIGURE 5: Breadboard — Node B (Zero-Trust Verifier + ZEROIZE/EMCON on BB-102)
-# ==============================================================================
-def gen_fig5_node_b_crypto_bb102():
-    fig, ax = plt.subplots(figsize=(14.6, 15.6), dpi=300)
-    active = [
-        (2, "R"), (3, "L"), (4, "L"), (5, "L"), (5, "R"), (9, "L"),
-        (12, "R"), (14, "R"), (15, "R"), (16, "R"), (17, "L"), (17, "R"),
-        (18, "R"), (19, "L"), (19, "R"), (20, "L"), (20, "R"),
-        (25, "L"), (25, "R"), (26, "L"), (27, "L"), (28, "L"), (29, "L"),
-        (30, "L"), (31, "L"), (32, "L"), (33, "L"), (33, "R"),
-        (42, "L"), (44, "L"), (46, "L"), (48, "L"),
-        (48, "R"), (50, "R"), (52, "R"),
-    ]
-    draw_breadboard_base(ax, 58, active, show_split_rail_jumpers=True)
-    draw_pico2w_board(ax, top_row=1)
-
-    draw_wire(ax, xy("-L", 2), xy("-R", 2), "#1E293B", bend=0.55)
-    draw_wire(ax, xy("a", 3), xy("-L", 3), "#1E293B")
-    draw_wire(ax, xy("i", 18), xy("-R", 18), "#1E293B")
-    draw_wire(ax, xy("i", 5), xy("+R", 5), "#DC2626")
-    draw_schottky(ax, xy("+L", 2), xy("a", 2))
-    draw_wire(ax, xy("b", 2), xy("j", 2), "#DC2626", bend=0.65)
-
-    draw_e22_ravine_adapter(ax, "U4", top_row=25)
-    draw_wire(ax, xy("j", 25), xy("-R", 25), "#1E293B")
-    draw_wire(ax, xy("d", 25), xy("+R", 24), "#DC2626", bend=0.55)
-    draw_electrolytic_cap(ax, xy("+R", 35), xy("-R", 35))
-    draw_ceramic_cap(ax, xy("+R", 37), xy("-R", 37), facecolor="#F59E0B")
-
-    draw_wire(ax, xy("j", 19), xy("d", 26), "#FFFFFF", bend_x=-0.5)
-    draw_wire(ax, xy("j", 17), xy("c", 27), "#2563EB", bend_x=-0.5)
-    draw_wire(ax, xy("j", 16), xy("b", 28), "#16A34A", bend_x=-0.5)
-    draw_wire(ax, xy("j", 20), xy("c", 29), "#EAB308", bend_x=-0.5)
-    draw_wire(ax, xy("i", 15), xy("d", 30), "#A855F7", bend_x=-0.4)
-    draw_wire(ax, xy("i", 14), xy("c", 31), "#EC4899", bend_x=-0.4)
-    draw_wire(ax, xy("i", 12), xy("d", 32), "#94A3B8", bend_x=-0.4)
-    draw_wire(ax, xy("b", 19), xy("b", 33), "#06B6D4", bend_x=-0.65)
-    draw_wire(ax, xy("a", 17), xy("g", 33), "#F97316", bend=-0.9)
-
-    for r_tp in [26, 27, 30, 31]:
-        draw_testpoint(ax, xy("a", r_tp))
-
-    draw_tactile_button(ax, xy("c", 9), xy("-L", 9), label="ZERO")
-    draw_wire(ax, xy("b", 4), xy("b", 42), "#16A34A", bend_x=-0.7)
-    draw_axial_part(ax, xy("d", 42), xy("d", 44), body_color="#FDE68A")
-    draw_led(ax, xy("b", 44), xy("-L", 44), "#22C55E")
-
-    draw_wire(ax, xy("a", 5), xy("a", 46), "#DC2626", bend_x=-0.9)
-    draw_axial_part(ax, xy("d", 46), xy("d", 48), body_color="#FDE68A")
-    draw_led(ax, xy("b", 48), xy("-L", 48), "#EF4444")
-
-    draw_wire(ax, xy("c", 20), xy("f", 48), "#3B82F6", bend_x=0.4)
-    draw_axial_part(ax, xy("g", 48), xy("g", 50), body_color="#FDE68A")
-    draw_ceramic_cap(ax, xy("h", 50), xy("-R", 50), facecolor="#A855F7")
-    draw_ceramic_cap(ax, xy("i", 50), xy("i", 52), facecolor="#38BDF8")
-
-    pam = patches.FancyBboxPatch((15.2, -55.3), 4.3, 4.8, boxstyle="round,pad=0.08,rounding_size=0.22",
-                                 facecolor="#15803D", edgecolor="#14532D", lw=1.4, zorder=6.0)
-    ax.add_patch(pam)
-    ax.text(17.35, -52.9, "U5 PAM8403\nУНЧ D-класу", color="#FFFFFF", fontsize=7.3, fontweight="bold", ha="center", va="center", zorder=6.3)
-    spk = patches.Circle((17.5, -57.8), 1.55, facecolor="#334155", edgecolor="#0F172A", lw=1.5, zorder=6.0)
-    ax.add_patch(spk)
-    ax.add_patch(patches.Circle((17.5, -57.8), 0.60, facecolor="#0F172A", zorder=6.2))
-    ax.text(20.1, -57.8, "BA1 8 Ом\n(звук тільки\nпісля PASS!)", color="#0F172A", fontsize=7.6, fontweight="bold", ha="left", va="center", zorder=6.3)
-    draw_wire(ax, xy("j", 52), (15.2, -53.0), "#FFFFFF")
-    draw_wire(ax, xy("+L", 52), (15.2, -51.5), "#DC2626", bend=-0.5)
-    draw_wire(ax, xy("-R", 54), (15.2, -54.5), "#1E293B")
-    draw_wire(ax, (17.0, -55.3), (16.8, -56.4), "#DC2626", bend_x=-0.2)
-    draw_wire(ax, (17.8, -55.3), (18.2, -56.4), "#1E293B", bend_x=0.2)
-
-    callout(ax, xy("c", 9), (-8.8, -8.5),
-            "Аварійна кнопка SB2 ZEROIZE\n(GP6 → переривання IRQ):\nзатирає ключі сеансу в SRAM\nнулями за < 5 мкс і переводить\nSX1262 у радіомовчання EMCON!",
-            fc="#FEF2F2", ec="#DC2626")
-    callout(ax, xy("b", 44), (-8.8, -44.5),
-            "HL3 (зелений, GP2): PASS —\nтег Poly1305 і лічильник свіжі!\nHL4 (червоний, GP3): REJECT —\nпідміна біта, повтор Replay\nабо активовано ZEROIZE!",
-            fc="#F0FDF4", ec="#16A34A")
-    callout(ax, (17.35, -50.5), (15.5, -42.0),
-            "Голосовий тракт PAM8403\nрозблоковується ТІЛЬКИ\nпісля подвійного вердикту:\nPoly1305 OK + Anti-Replay OK",
-            fc="#EFF6FF", ec="#2563EB")
-    callout(ax, xy("a", 31), (-8.8, -28.0),
-            "Щупи LogicTracer (26a..31a):\nCH1 → DIO1 (прийом пакета)\nCH2 → GP2/GP3 (час перевірки\nChaCha20-Poly1305 ~118 мкс!)",
-            fc="#FDF4FF", ec="#A855F7")
-
-    ax.set_xlim(-14.6, 25.0)
-    ax.set_ylim(-60.2, 2.2)
-    ax.set_aspect("equal")
-    ax.axis("off")
-    fig.tight_layout(pad=0.3)
-    out = IMG_DIR / "part5-node-b-crypto-bb102.png"
+    IMG_DIR.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=300)
     plt.close(fig)
     print(f"[OK] Saved {out}")
 
 
 if __name__ == "__main__":
-    build_radiocourse_lib()
     gen_fig1_zerotrust_pki()
     gen_fig2_aead_antireplay_rp2350()
-    gen_fig3_crypto_nodes_schematic()
-    gen_fig4_node_a_crypto_bb801()
-    gen_fig5_node_b_crypto_bb102()
-    print("[ALL PART 5 VISUALS GENERATED SUCCESSFULLY]")
+    print("[ALL PART 5 PROTOCOL & CRYPTO FIGURES GENERATED SUCCESSFULLY]")

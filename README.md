@@ -1,7 +1,7 @@
 # Amateur Radio & FPGA/GPU SDR DIY (`amateur-radio-diy`)
 
 > **Автор:** Микола Федчик (Mykola Fedchyk)  
-> **Призначення репозиторію:** Відкриті навчально-практичні та інженерні матеріали з радіоелектроніки, цифрової обробки сигналів (DSP) і програмно-визначуваних радіосистем (SDR) — із верифікованими принциповими схемами у **KiCad 10** (`0` помилок і попереджень ERC), монтажними діаграмами у роздільній здатності **300 DPI** та перевіреним вихідним кодом на **C11**, **Verilog-2005** і **Python**.
+> **Призначення репозиторію:** Відкриті навчально-практичні та інженерні матеріали з радіоелектроніки, цифрової обробки сигналів (DSP) і програмно-визначуваних радіосистем (SDR) — із повністю верифікованими принциповими електричними та монтажними схемами у **KiCad 11** (0 порушень ERC і DRC, 0 нерозведених кіл, повна парність схеми та плати), векторними кресленнями SVG/PDF у [`docs/kicad11/`](docs/kicad11/), трасованими 3D-рендерами плат із координатною сіткою та перевіреним вихідним кодом на **C11**, **Verilog-2005** і **Python**.
 
 ---
 
@@ -18,7 +18,7 @@
 - **[Частина 3. Супергетеродин, дзеркальний канал, односмугова модуляція (SSB), синтезатор Si5351A, змішувач Тейло та квадратурний I/Q SDR](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part3-Heterodyne-IQ-SDR-Pico-UA.md)**
 - **[Частина 4. Лінійна частотна модуляція LoRa (CSS), автономна пакетна мережа Store-and-Forward у стилі FidoNet та мовний вокодер Codec2](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part4-LoRa-Mesh-Fidonet-Codec2-UA.md)**
 - **[Частина 5. Криптографічний захист відкритого радіоканалу за принципом Zero-Trust: Ed25519, X25519, ChaCha20-Poly1305, сліпий репітер та захист від повторів](Radio_Circuits/DOU-Radio-Circuits-For-Programmers-Part5-Crypto-Auth-ZeroTrust-LoRa-UA.md)**
-- **[`Radio_Circuits/schematics/`](Radio_Circuits/schematics/)** — 8 проєктів принципових схем KiCad 10 (`.kicad_sch`), бібліотека символів `RadioCourse.kicad_sym` і генератори монтажних схем на макетних платах.
+- **[`Radio_Circuits/schematics/`](Radio_Circuits/schematics/)** — 8 проєктів принципових і монтажних схем KiCad 11 (`.kicad_sch` + `.kicad_pcb` для макетних плат FR4 із кроком 2,54 мм без перехідних отворів поза сіткою), бібліотеки `RadioCourse.kicad_sym` та `RadioCourse.pretty`, а також генератори на базі нативного Python IPC API `kipy`.
 
 ---
 
@@ -30,23 +30,26 @@
 - **[Частина 1. Ревізія PYNQ-Z1, синхронний Dual-SAR XADC, пряме оцифрування КХ 65 MSPS на AD9226 та синтез багатокаскадного DDC у Verilog](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md)**
 - **[Частина 2. Когерентний векторний аналізатор антен (VNA) із деембедингом SOL та НВЧ-тракт 50 МГц – 4,4 ГГц із підвибіркою високої ПЧ 78,0 МГц у третій зоні Найквіста](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md)**
 - **[Частина 3. Гетерогенний комплекс PYNQ-Z1 + NVIDIA Jetson AGX Orin: узгодження 3,3/1,8 В (TXS0108E), синхронізація IEEE 1588 PTPv2, Zero-Copy LPDDR5, детектор 2D CA-CFAR і класифікація модуляцій за 1,64 мс](PYNQ_SDR/DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md)**
-- **[`PYNQ_SDR/schematics/`](PYNQ_SDR/schematics/)** — 5 проєктів принципових схем KiCad 10 (`.kicad_sch`), бібліотека символів `PYNQSDR.kicad_sym` і скрипти генерації монтажних та спектральних діаграм.
+- **[`PYNQ_SDR/schematics/`](PYNQ_SDR/schematics/)** — 5 проєктів двошарових ВЧ- та змішано-сигнальних друкованих плат у KiCad 11 (`.kicad_sch` + `.kicad_pcb` із суцільним полігоном землі, прошивкою перехідними отворами та локальною ВЧ-розв’язкою), бібліотеки `PYNQSDR.kicad_sym` та `PYNQSDR.pretty` і генератор `build_pynqsdr_kipy11.py`.
 
 ---
 
-## Перевірка принципових схем та відтворення ілюстрацій
+### 3. [`docs/kicad11/`](docs/kicad11/) — Векторні креслення схем і плат (SVG та PDF)
 
-Усі 13 принципових електричних схем репозиторію проходять автоматичну перевірку електричних правил з’єднань KiCad 10 CLI без жодної помилки чи попередження:
+Усі 13 апаратних проєктів обох серій мають сувору взаємно-однозначну відповідність між вихідними файлами у `schematics/` та готовими векторними матеріалами у [`docs/kicad11/`](docs/kicad11/) (52 файли: для кожного проєкту експортуються `*-schematic.svg`, `*-schematic.pdf`, вид зверху `*-top.svg` і дзеркальний вид знизу для паяння `*-bottom-mirrored.svg`).
+
+---
+
+## Перевірка принципових і монтажних схем та перезбірка проєкту
+
+Усі 13 проєктів KiCad 11 будуються через нативний інтерфейс `kipy` + `kicad11-cli` і проходять наскрізну перевірку за допомогою кореневого `Makefile` (0 помилок і попереджень ERC та DRC, 0 нерозведених зв’язків, 0 розбіжностей `--schematic-parity`, 0 перехідних отворів поза сіткою 2,54 мм для макетних плат і 0 битих посилань у документації):
 
 ```bash
-# Електрична перевірка всіх принципових схем обох серій
-for sch in Radio_Circuits/schematics/*/*.kicad_sch PYNQ_SDR/schematics/*/*.kicad_sch; do
-  kicad-cli sch erc --exit-code-violations "$sch"
-done
+# Повна перезбірка всіх 13 проєктів (схеми, плати, векторні SVG/PDF у docs/kicad11/ та 3D-рендери)
+make all
 
-# Повторна генерація схем та 300-DPI ілюстрацій інженерної серії PYNQ + Orin
-python3 PYNQ_SDR/schematics/build_pynq_kicad.py
-python3 PYNQ_SDR/schematics/generate_pynq_visuals.py
+# Сувора автоматична верифікація ERC, DRC, парності схема-плата, палітри SVG та посилань у Markdown
+make verify
 ```
 
 ---
