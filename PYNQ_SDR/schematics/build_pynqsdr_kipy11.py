@@ -35,6 +35,7 @@ sys.path.insert(0, str(THIS_DIR))
 
 import kipy_engine11 as ke
 import pynqsdr_lib11 as plib
+import wiring3d11
 from perfboard_router11 import PerfboardPcbHelper
 from kipy.common_types import Vector2
 from kipy.proto.board.board_types_pb2 import BoardLayer as BL
@@ -601,7 +602,7 @@ def build_p1_xadc() -> Dict:
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p1-xadc-schematic.png",
-        board_png_specs=[(IMG_DIR / "pynq-sdr-p1-xadc-wiring.png", None)],
+        board_png_specs=[],  # wiring views are produced by wiring3d11
     )
     return {"name": stem, "board": board_code, "size_mm": (70, 50), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
@@ -847,7 +848,7 @@ def build_p1_ad9226() -> Dict:
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p1-ad9226-schematic.png",
-        board_png_specs=[(IMG_DIR / "pynq-sdr-p1-ad9226-wiring.png", None)],
+        board_png_specs=[],
     )
     return {"name": stem, "board": board_code, "size_mm": (90, 70), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
@@ -1142,7 +1143,7 @@ def build_p2_vna_tx() -> Dict:
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p2-vna-tx-schematic.png",
-        board_png_specs=[(IMG_DIR / "pynq-sdr-p2-vna-wiring.png", None)],
+        board_png_specs=[],
     )
     return {"name": stem, "board": board_code, "size_mm": (120, 80), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
@@ -1433,7 +1434,7 @@ def build_p2_uhf_4ghz() -> Dict:
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p2-uhf-4ghz-schematic.png",
-        board_png_specs=[(IMG_DIR / "pynq-sdr-p2-uhf-wiring.png", None)],
+        board_png_specs=[],
     )
     return {"name": stem, "board": board_code, "size_mm": (120, 80), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
@@ -1741,7 +1742,7 @@ def build_p3_hetero_sync() -> Dict:
         pcb_path=pp,
         docs_base=docs_base,
         sch_png_path=IMG_DIR / "pynq-sdr-p3-hetero-sync-schematic.png",
-        board_png_specs=[(IMG_DIR / "pynq-sdr-p3-orin-wiring.png", None)],
+        board_png_specs=[],
     )
     return {"name": stem, "board": board_code, "size_mm": (70, 50), "sig_vias": n_sig_vias, "gnd_vias": n_gnd_vias}
 
@@ -1770,6 +1771,7 @@ def main() -> None:
                 continue
             print(f"\n>>> Building, Verifying & Exporting [{tag}] ...")
             info = fn()
+            wiring3d11.process(info["name"], render="--skip-3d" not in sys.argv)
             print(
                 f"    PASS [{info['name']}] on {info['board']} ({info['size_mm'][0]}x{info['size_mm'][1]} mm, "
                 f"{info['sig_vias']} sig vias, {info['gnd_vias']} GND vias): 0 ERC | 0 DRC | 0 Parity | 0 Off-Grid"

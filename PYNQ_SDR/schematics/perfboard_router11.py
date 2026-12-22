@@ -24,6 +24,8 @@ import pynqsdr_lib11 as plib
 
 PITCH = plib.PITCH
 HALF_PITCH = round(PITCH * 0.5, 4)
+# Footprint prefixes whose body touches the board, leaving no room for a top-side wire
+FLAT_PARTS = ("KF301", "SMA_", "C_Film", "BPF_", "Shield_Wall")
 
 _MOD_FAB_CACHE: Dict[str, Tuple[List[Tuple[float, float, float, float]], Tuple[float, float, float, float]]] = {}
 
@@ -141,6 +143,7 @@ class PerfboardPcbHelper:
         self.placed_meta: Dict[str, Tuple[float, float, float, float, float]] = {}
         self.extra_mechanical_meta: List[Tuple[str, str, float, float, float]] = []
         self.via_holes: Set[Tuple[int, int]] = set()
+        self.bottom_only_pads: Set[Tuple[int, int]] = set()
         self.emitted_tracks: List[Tuple[float, float, float, float, int]] = []
         self.sig_via_count = 0
         self.gnd_via_count = 0
@@ -243,6 +246,30 @@ class PerfboardPcbHelper:
                 self.occ[(gx, gy, 0)] = net_name
                 self.occ[(gx, gy, 1)] = net_name
 
+        self._block_top_under_flat_parts(extra_mechanicals)
+
+    def _block_top_under_flat_parts(self, extra_mechanicals: Sequence[Tuple[str, str, float, float, float]]) -> None:
+        """No top-side wire can run under a part sitting flat on the board; its pads are wired from below."""
+        parts = [
+            (fp.definition.id.name, fp.position.x / 1e6, fp.position.y / 1e6, self.placed_meta.get(ref, (0, 0, 0.0))[2])
+            for ref, fp in self.brd.fps.items()
+        ]
+        parts += [(lib_fp.split(":")[-1], mx, my, mang) for lib_fp, _, mx, my, mang in extra_mechanicals]
+        for name, px, py, ang in parts:
+            if not name.startswith(FLAT_PARTS):
+                continue
+            _, (x0, y0, x1, y1) = _load_mod_fab_geometry(name)
+            ca, sa = math.cos(math.radians(ang)), math.sin(math.radians(ang))
+            xs = [px + x * ca + y * sa for x in (x0, x1) for y in (y0, y1)]
+            ys = [py - x * sa + y * ca for x in (x0, x1) for y in (y0, y1)]
+            for gx in range(self.gx_max + 1):
+                for gy in range(self.gy_max + 1):
+                    x, y = self.gxy_to_mm(gx, gy)
+                    if min(xs) - 0.1 <= x <= max(xs) + 0.1 and min(ys) - 0.1 <= y <= max(ys) + 0.1:
+                        self.occ[(gx, gy, 0)] = "__FLAT__"
+                        if (gx, gy) in self.pad_gxy_net:
+                            self.bottom_only_pads.add((gx, gy))
+
     def _segment_width(self, gx1: int, gy1: int, gx2: int, gy2: int, net_name: str, base_w: float) -> float:
         """Choose `base_w` (`0.42 mm`) when perpendicular neighbors have no foreign THT pad, else `0.30 mm`."""
         if base_w <= 0.30:
@@ -300,6 +327,8 @@ class PerfboardPcbHelper:
         # Seed tree with first pad (both F.Cu and B.Cu are connected through the THT barrel)
         p0 = pads[0]
         tree_nodes: Set[Tuple[int, int, int]] = {(p0[0], p0[1], 0), (p0[0], p0[1], 1)}
+        if p0 in self.bottom_only_pads:
+            tree_nodes.discard((p0[0], p0[1], 0))
         remaining: Set[Tuple[int, int]] = set(pads[1:])
 
         while remaining:
@@ -369,6 +398,8 @@ class PerfboardPcbHelper:
                 # 2) Layer transition (`F.Cu <-> B.Cu`) ONLY at THT pads of `net_name` OR open integer holes!
                 other_lyr = 1 - lyr
                 if (gx, gy) in pad_set:
+                    if other_lyr == 0 and (gx, gy) in self.bottom_only_pads:
+                        continue
                     nd = d
                     nst = (gx, gy, other_lyr, 0)
                     if nd < dist.get(nst, 10**9):
@@ -411,7 +442,7 @@ class PerfboardPcbHelper:
                 gx, gy, lyr = chain[i]
                 self.occ[(gx, gy, lyr)] = net_name
                 tree_nodes.add((gx, gy, lyr))
-                if (gx, gy) in pad_set:
+                if (gx, gy) in pad_set and not (lyr == 1 and (gx, gy) in self.bottom_only_pads):
                     tree_nodes.add((gx, gy, 1 - lyr))
                 i += 1
 
@@ -446,7 +477,8 @@ class PerfboardPcbHelper:
                 self._emit_track(seg_start, chain[-1], net_name, base_w)
 
             remaining.discard(goal_pad)
-            tree_nodes.add((goal_pad[0], goal_pad[1], 0))
+            if goal_pad not in self.bottom_only_pads:
+                tree_nodes.add((goal_pad[0], goal_pad[1], 0))
             tree_nodes.add((goal_pad[0], goal_pad[1], 1))
 
     def _emit_track(

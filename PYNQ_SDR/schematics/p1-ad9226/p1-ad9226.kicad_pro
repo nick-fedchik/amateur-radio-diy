@@ -817,7 +817,7 @@
       {
         "filename": "p1-ad9226.kicad_sch",
         "name": "",
-        "uuid": "2d6fce6f-daab-4605-8fc7-2d7843627d92"
+        "uuid": "a2ced515-e84f-4d4e-8fd2-92da28860eab"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "2d6fce6f-daab-4605-8fc7-2d7843627d92",
+      "a2ced515-e84f-4d4e-8fd2-92da28860eab",
       ""
     ]
   ],

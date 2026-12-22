@@ -817,7 +817,7 @@
       {
         "filename": "p3-hetero-sync.kicad_sch",
         "name": "",
-        "uuid": "53db89d1-c1ac-4c81-bfde-f0646d60fa0d"
+        "uuid": "fbb64864-94b3-4d16-b115-b3e5a30d2117"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "53db89d1-c1ac-4c81-bfde-f0646d60fa0d",
+      "fbb64864-94b3-4d16-b115-b3e5a30d2117",
       ""
     ]
   ],

@@ -817,7 +817,7 @@
       {
         "filename": "p2-vna-tx.kicad_sch",
         "name": "",
-        "uuid": "38a8283c-7166-4441-a5fd-86a6896ceff2"
+        "uuid": "fe0fc9fa-8711-4147-bc48-6db42abec852"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "38a8283c-7166-4441-a5fd-86a6896ceff2",
+      "fe0fc9fa-8711-4147-bc48-6db42abec852",
       ""
     ]
   ],
