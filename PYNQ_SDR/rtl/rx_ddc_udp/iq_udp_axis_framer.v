@@ -21,6 +21,7 @@ module iq_udp_axis_framer #(
     input  wire        m_axis_tready,
     output reg         m_axis_tlast,
     output reg         wake_jetson_pulse,
+    output reg         rf_env,
     output wire [11:0] fifo_level,
     output reg  [13:0] drop_grp_cnt
 );
@@ -135,8 +136,13 @@ module iq_udp_axis_framer #(
             m_axis_tvalid     <= 1'b0;
             m_axis_tlast      <= 1'b0;
             wake_jetson_pulse <= 1'b0;
+            rf_env            <= 1'b0;
         end else begin
             wake_jetson_pulse <= 1'b0;
+
+            // L1 threshold comparator level, refreshed on every decimated I/Q sample
+            if (iq_stb)
+                rf_env <= |ch_hit;
 
             if (iq_stb && !accept_new_grp && (drop_grp_cnt != 14'h3FFF))
                 drop_grp_cnt <= drop_grp_cnt + 14'd1;

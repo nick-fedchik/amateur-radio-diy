@@ -1177,20 +1177,20 @@ def build_p2_uhf_4ghz() -> Dict:
         "p2_uhf_4ghz",
         board_code,
         [
-            (hole(42, 5), "j4_pwr", 1, W_RED, 16.0),
-            (hole(42, 6), "pmod_jb", 1, W_BLU, 18.0),
-            (hole(42, 7), "pmod_ja", 1, W_CYN, 19.5),
-            (hole(42, 8), "pmod_ja", 2, W_ORG, 17.0),
-            (hole(42, 9), "pmod_ja", 3, W_YEL, 16.0),
-            (hole(42, 10), "pmod_ja", 4, W_GRN, 15.0),
-            (hole(42, 11), "pmod_jb", 3, W_BLK, 13.5),
-            (hole(42, 17), "ck_low", 1, W_YEL, 18.5),
-            (hole(42, 18), "ck_low", 2, W_BLU, 17.5),
-            (hole(42, 19), "ck_low", 3, W_ORG, 16.5),
-            (hole(42, 20), "ck_low", 4, W_GRN, 15.5),
-            (hole(42, 21), "ck_high", 2, W_PUR, 16.5),
-            (hole(42, 22), "ck_high", 3, W_PUR, 15.5),
-            (hole(42, 23), "ck_high", 4, W_BLK, 13.5),
+            (hole(42, 14), "j4_pwr", 1, W_RED, 16.0),
+            (hole(42, 15), "pmod_jb", 1, W_BLU, 18.0),
+            (hole(42, 16), "pmod_ja", 1, W_CYN, 19.5),
+            (hole(42, 17), "pmod_ja", 2, W_ORG, 17.0),
+            (hole(42, 18), "pmod_ja", 3, W_YEL, 16.0),
+            (hole(42, 19), "pmod_ja", 4, W_GRN, 15.0),
+            (hole(42, 20), "pmod_jb", 3, W_BLK, 13.5),
+            (hole(42, 22), "ck_low", 1, W_YEL, 18.5),
+            (hole(42, 23), "ck_low", 2, W_BLU, 17.5),
+            (hole(42, 24), "ck_low", 3, W_ORG, 16.5),
+            (hole(42, 25), "ck_low", 4, W_GRN, 15.5),
+            (hole(42, 26), "ck_high", 2, W_PUR, 16.5),
+            (hole(42, 27), "ck_high", 3, W_PUR, 15.5),
+            (hole(42, 28), "ck_high", 4, W_BLK, 13.5),
         ],
     )
 
@@ -1202,29 +1202,43 @@ def build_p2_uhf_4ghz() -> Dict:
         sp,
         pp,
     ):
-        sch.section_box(10, 12, 223, 184, "Макетна плата FR4 SKV173 (80x120 мм, 42x30): МШП SPF5189Z, змішувач ADE-25MH, ADF4351, ПФ 78 МГц та AD9226")
+        sch.section_box(10, 12, 223, 203, "Макетна плата FR4 SKV173 (80x120 мм, 42x30): МШП SPF5189Z, змішувач ADE-25MH, ADF4351, підсилювачі ПЧ і гетеродина, AD9226")
         sch.section_box(227, 28, 288, 158, "Штатна плата Digilent PYNQ-Z1")
 
         # --- UHF LNA (`SPF5189Z` on `SKV484`) -> Mixer (`ADE-25MH` on `NPN476`) -> 78 MHz BPF -> Balun -> AD9226 ---
         j1 = sch.place("PYNQSDR:SMA_50R", "J1", "RFIN_0.4-2.5G", g(20.32), g(50.80), footprint="PYNQSDR:SMA_Perim_L", ref_off=(0, -11.2), val_off=(0, -7.8))
         stub_gnd(sch, j1["2"], "R", 2.54)
         c1 = sch.place("Device:C", "C1", "47pF_C0G", g(35.56), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
-        u2 = sch.place("PYNQSDR:SPF5189Z_SKV484", "U2", "SPF5189Z_SKV484", g(50.80), g(50.80), footprint="PYNQSDR:Adapter_SKV484_SPF5189Z", ref_off=(0, -10.5), val_off=(2.8, 9.8), val_align="L")
+        u2 = sch.place("PYNQSDR:SPF5189Z_SKV484", "U2", "SPF5189Z_SKV484", g(71.12), g(50.8), footprint="PYNQSDR:Adapter_SKV484_SPF5189Z", ref_off=(0, -10.5), val_off=(2.8, 9.8), val_align="L")
+
+        fl2 = sch.place("PYNQSDR:RF_BPF_SIP3", "FL2", "BPF_RF_BAND", g(50.80), g(50.80), footprint="PYNQSDR:Module_RF_BPF_SIP3", ref_off=(0, -11.4), val_off=(0, -8.0))
+        fl3 = sch.place("PYNQSDR:RF_BPF_SIP3", "FL3", "BPF_RF_BAND", g(111.76), g(50.80), footprint="PYNQSDR:Module_RF_BPF_SIP3", ref_off=(0, -11.4), val_off=(0, -8.0))
+        u8 = sch.place("PYNQSDR:RF_Gain_SIP4", "U8", "ERA-5SM+", g(102.87), g(86.36), footprint="PYNQSDR:Module_RF_Gain_SIP4", ref_off=(0, -11.0), val_off=(0, -7.6))
+        u9 = sch.place("PYNQSDR:RF_Gain_SIP4", "U9", "ERA-6SM+", g(154.94), g(86.36), footprint="PYNQSDR:Module_RF_Gain_SIP4", ref_off=(0, -11.0), val_off=(0, -7.6))
+        u10 = sch.place("PYNQSDR:RF_Gain_SIP4", "U10", "ERA-6SM+", g(157.48), g(104.14), footprint="PYNQSDR:Module_RF_Gain_SIP4", ref_off=(0, 7.6), val_off=(0, 11.0))
 
         # Bias-tee for SPF5189Z (`L1 100nH` + `R1 12R` + `C2 100nF` to `+5V_ANA`)
-        l1 = sch.place("Device:L", "L1", "100nH", g(63.50), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:L_Axial_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
-        r1 = sch.place("Device:R", "R1", "12R", g(48.26), g(22.86), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.6), val_off=(0, 3.6))
-        c2 = sch.place("Device:C", "C2", "100nF", g(73.66), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
-        c3 = sch.place("Device:C", "C3", "47pF_C0G", g(68.58), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
+        l1 = sch.place("Device:L", "L1", "100nH", g(86.36), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:L_Axial_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
+        r1 = sch.place("Device:R", "R1", "12R", g(71.12), g(22.86), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.6), val_off=(0, 3.6))
+        c2 = sch.place("Device:C", "C2", "100nF", g(96.52), g(29.21), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
+        c3 = sch.place("Device:C", "C3", "47pF_C0G", g(93.98), g(48.26), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2H", ref_off=(0, -4.0), val_off=(0, 4.0))
 
-        u3 = sch.place("PYNQSDR:ADE25MH_NPN476", "U3", "ADE-25MH_NPN476", g(88.90), g(50.80), footprint="PYNQSDR:Adapter_NPN476_ADE25MH", ref_off=(0, -13.2), val_off=(0, -9.8))
-        fl1 = sch.place("PYNQSDR:BPF_78MHz_Can", "FL1", "BPF_78MHz_3P", g(114.30), g(50.80), footprint="PYNQSDR:BPF_78MHz_Can_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
-        t1 = sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(142.24), g(50.80), footprint="PYNQSDR:Balun_FT37_43_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
+        u3 = sch.place("PYNQSDR:ADE25MH_NPN476", "U3", "ADE-25MH_NPN476", g(132.08), g(50.8), footprint="PYNQSDR:Adapter_NPN476_ADE25MH", ref_off=(0, -13.2), val_off=(0, -9.8))
+        fl1 = sch.place("PYNQSDR:BPF_78MHz_Can", "FL1", "BPF_78MHz_3P", g(129.54), g(86.36), footprint="PYNQSDR:BPF_78MHz_Can_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
+        t1 = sch.place("PYNQSDR:Balun_FT37_43", "T1", "FT37-43_1:1", g(180.34), g(86.36), footprint="PYNQSDR:Balun_FT37_43_4Pin", ref_off=(0, -11.4), val_off=(0, -8.0))
         u5 = sch.place("PYNQSDR:AD9226_Module", "U5", "AD9226_65MSPS", g(179.07), g(53.34), footprint="PYNQSDR:Module_AD9226_9Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
         r9 = sch.place("Device:R", "R9", "33R", g(154.94), g(68.58), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.4), val_off=(0, 3.4))
 
+        def rail_9v(pin: Vector2) -> None:
+            """Drop the amplifier supply pin to a `+9V_AMP` label below the signal row."""
+            px, py = pin.x / 1e6, pin.y / 1e6
+            sch.wire_mm(px, py, px, py + 1.27)
+            sch.label_mm("+9V_AMP", px, py + 1.27, angle_deg=270.0, size_mm=1.05)
+
         sch.wire_ortho(j1["1"], c1["1"])
-        sch.wire_ortho(c1["2"], u2["1"])
+        sch.wire_ortho(c1["2"], fl2["1"])
+        stub_gnd(sch, fl2["2"], "D", 2.54)
+        sch.wire_ortho(fl2["3"], u2["1"])
         stub_gnd(sch, u2["2"], "D", 2.54)
         sch.wire_ortho(u2["3"], c3["1"])
         sch.wire_ortho(l1["2"], v2n(l1["2"].x, u2["3"].y))
@@ -1235,18 +1249,25 @@ def build_p2_uhf_4ghz() -> Dict:
         sch.junction(l1["1"])
         stub_gnd(sch, c2["2"], "D", 2.54)
 
-        sch.wire_ortho(c3["2"], u3["1"])
+        sch.wire_ortho(c3["2"], fl3["1"])
+        stub_gnd(sch, fl3["2"], "D", 2.54)
+        sch.wire_ortho(fl3["3"], u3["1"])
         stub_gnd(sch, u3["4"], "D", 2.54)
-        sch.wire_ortho(u3["3"], fl1["1"])
+        stub_label(sch, u3["3"], "IF_MIX", "R", 2.54)
+        stub_label(sch, u8["1"], "IF_MIX", "L", 5.08)
+        stub_gnd(sch, u8["2"], "D", 2.54)
+        sch.wire_ortho(u8["3"], fl1["1"])
+        rail_9v(u8["4"])
         stub_gnd(sch, fl1["2"], "D", 2.54)
         stub_gnd(sch, fl1["4"], "D", 2.54)
-        sch.wire_ortho(fl1["3"], t1["1"])
+        sch.wire_ortho(fl1["3"], u9["1"])
+        stub_gnd(sch, u9["2"], "D", 2.54)
+        sch.wire_ortho(u9["3"], t1["1"])
+        rail_9v(u9["4"])
         stub_gnd(sch, t1["2"], "D", 2.54)
         stub_gnd(sch, t1["3"], "D", 2.54)
-        # Enter `RFIN` from the left: a vertical at the module pin column would touch the +3V3 pin above it
-        sch.wire_mm(t1["4"].x / 1e6, t1["4"].y / 1e6, 153.67, t1["4"].y / 1e6)
-        sch.wire_mm(153.67, t1["4"].y / 1e6, 153.67, u5["3"].y / 1e6)
-        sch.wire_mm(153.67, u5["3"].y / 1e6, u5["3"].x / 1e6, u5["3"].y / 1e6)
+        stub_label(sch, t1["4"], "ADC_IN", "R", 2.54)
+        stub_label(sch, u5["3"], "ADC_IN", "L", 5.08)
 
         stub_label(sch, u5["1"], "+5V_ANA", "L", 5.08)
         stub_label(sch, u5["2"], "+3V3", "L", 5.08)
@@ -1261,16 +1282,16 @@ def build_p2_uhf_4ghz() -> Dict:
         stub_gnd(sch, u5["9"], "R", 2.54)
 
         # --- ADF4351 PLL Synthesizer + 200R SPI Damping + 3 dB LO Pi-Pad (`y = 93..115`) ---
-        r5 = sch.place("Device:R", "R5", "200R", g(35.56), g(93.98), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
-        r6 = sch.place("Device:R", "R6", "200R", g(35.56), g(104.14), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
-        r7 = sch.place("Device:R", "R7", "200R", g(35.56), g(114.30), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
-        u4 = sch.place("PYNQSDR:ADF4351_Module", "U4", "ADF4351_PLL", g(68.58), g(101.60), footprint="PYNQSDR:Module_ADF4351_7Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
-        c8 = sch.place("Device:C", "C8", "100nF", g(40.64), g(77.47), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
+        r5 = sch.place("Device:R", "R5", "200R", g(35.56), g(99.06), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        r6 = sch.place("Device:R", "R6", "200R", g(35.56), g(109.22), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        r7 = sch.place("Device:R", "R7", "200R", g(35.56), g(119.38), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(0, -3.0), val_off=(0, 3.0))
+        u4 = sch.place("PYNQSDR:ADF4351_Module", "U4", "ADF4351_PLL", g(68.58), g(106.68), footprint="PYNQSDR:Module_ADF4351_7Pin", ref_off=(0, -15.5), val_off=(0, 15.5))
+        c8 = sch.place("Device:C", "C8", "100nF", g(40.64), g(82.55), ori=SSO.SSO_0, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(-4.5, -1.8), val_off=(-4.5, 1.8))
 
-        c4 = sch.place("Device:C", "C4", "47pF_C0G", g(93.98), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(0, -3.8), val_off=(0, 3.8))
-        r2 = sch.place("Device:R", "R2", "300R", g(106.68), g(107.95), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-4.4, -1.8), val_off=(-4.4, 1.8))
-        r3 = sch.place("Device:R", "R3", "18R", g(119.38), g(96.52), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span3V", ref_off=(0, -3.8), val_off=(0, 3.8))
-        r4 = sch.place("Device:R", "R4", "300R", g(132.08), g(107.95), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
+        c4 = sch.place("Device:C", "C4", "47pF_C0G", g(93.98), g(101.6), ori=SSO.SSO_90, footprint="PYNQSDR:C_Disc_Span2V", ref_off=(0, -3.8), val_off=(0, 3.8))
+        r2 = sch.place("Device:R", "R2", "300R", g(106.68), g(113.03), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(-4.4, -1.8), val_off=(-4.4, 1.8))
+        r3 = sch.place("Device:R", "R3", "18R", g(119.38), g(101.6), ori=SSO.SSO_90, footprint="PYNQSDR:R_Axial_Span3H", ref_off=(0, -3.8), val_off=(0, 3.8))
+        r4 = sch.place("Device:R", "R4", "300R", g(132.08), g(113.03), ori=SSO.SSO_0, footprint="PYNQSDR:R_Axial_Span2H", ref_off=(4.4, -1.8), val_off=(4.4, 1.8))
 
         stub_label(sch, u4["1"], "+3V3", "L", 5.08)
         stub_label(sch, c8["1"], "+3V3", "L", 5.08)
@@ -1300,10 +1321,39 @@ def build_p2_uhf_4ghz() -> Dict:
         sch.wire_ortho(r4["1"], v2n(r4["1"].x, r3["2"].y))
         sch.junction(v2n(r4["1"].x, r3["2"].y))
         stub_gnd(sch, r4["2"], "D", 2.54)
-        # Connect 3 dB LO Pi-pad output up to `ADE25MH.LO` (`u3["2"]`)
-        sch.wire_mm(132.08, r3["2"].y / 1e6, 132.08, 76.20)
-        sch.wire_mm(132.08, 76.20, 74.93, 76.20)
-        sch.wire_ortho(v2(74.93, 76.20), u3["2"], hv_first=False)
+        # The LO driver restores the +13 dBm needed by ADE-25MH after the 3 dB pad
+        sch.wire_mm(132.08, r3["2"].y / 1e6, u10["1"].x / 1e6, u10["1"].y / 1e6)
+        stub_gnd(sch, u10["2"], "D", 2.54)
+        stub_label(sch, u10["3"], "LO_DRV", "R", 5.08)
+        rail_9v(u10["4"])
+        lx, ly = u3["2"].x / 1e6, u3["2"].y / 1e6
+        sch.wire_mm(lx, ly, lx, 66.04)
+        sch.label_mm("LO_DRV", lx, 66.04, angle_deg=0.0, size_mm=1.05)
+
+        # --- Separate +9 V input for the three gain blocks ---
+        j5 = sch.place("PYNQSDR:Term_KF301_2P", "J5", "+9V_EXT", g(20.32), g(190.50), footprint="PYNQSDR:KF301_2Pin_V", ref_off=(0, -11.2), val_off=(0, -7.8))
+        stub_gnd(sch, j5["2"], "D", 2.54)
+        fb2 = sch.place("Device:FerriteBead", "FB2", "600R@100M", g(40.64), g(187.96), ori=SSO.SSO_90, footprint="PYNQSDR:L_Axial_Span2H", ref_off=(0, -4.0), val_off=(0, 4.2))
+        sch.wire_ortho(j5["1"], fb2["1"])
+        rail_y = fb2["2"].y / 1e6
+        p_f9 = sch.pwr_flag(fb2["2"].x / 1e6, rail_y - 5.08)
+        sch.wire(p_f9, fb2["2"])
+        c10 = sch.place("Device:C_Polarized", "C10", "10uF", g(55.88), g(193.04), ori=SSO.SSO_0, footprint="PYNQSDR:CP_Radial_Span2V", ref_off=(4.6, -1.8), val_off=(4.6, 1.8))
+        caps9 = [c10]
+        for ref, cx in (("C11", 76.20), ("C12", 96.52), ("C13", 116.84)):
+            fp_c = "PYNQSDR:C_Disc_Span2H" if ref == "C12" else "PYNQSDR:C_Disc_Span2V"
+            caps9.append(sch.place("Device:C", ref, "100nF", g(cx), g(193.04), ori=SSO.SSO_0, footprint=fp_c, ref_off=(4.6, -1.8), val_off=(4.6, 1.8)))
+        x_prev = fb2["2"].x / 1e6
+        for cap in caps9:
+            cx = cap["1"].x / 1e6
+            sch.wire_mm(x_prev, rail_y, cx, rail_y)
+            sch.wire_mm(cx, rail_y, cx, cap["1"].y / 1e6)
+            sch.junction_mm(cx, rail_y)
+            stub_gnd(sch, cap["2"], "D", 2.54)
+            x_prev = cx
+        sch.junction(fb2["2"])
+        sch.wire_mm(x_prev, rail_y, 127.0, rail_y)
+        sch.label_mm("+9V_AMP", 127.0, rail_y, angle_deg=0.0, size_mm=1.05)
 
         # --- LT3042 Low-Noise +5V Analog LDO + Si5351A (`y = 144..167`) ---
         j2 = sch.place("PYNQSDR:Term_KF301_2P", "J2", "+6V_EXT", g(20.32), g(142.24), footprint="PYNQSDR:KF301_2Pin_V", ref_off=(0, -11.2), val_off=(0, -7.8))
@@ -1351,13 +1401,13 @@ def build_p2_uhf_4ghz() -> Dict:
         stub_label(sch, u6["3"], "CK_SDA", "L", 5.08)
         stub_gnd(sch, u6["4"], "L", 2.54)
         sch.wire_ortho(u6["5"], r10["1"])
-        stub_label(sch, r10["2"], "JA4_MRCC", "R", 5.08)
+        stub_label(sch, r10["2"], "JA4_MRCC", "D", 5.08)
         stub_label(sch, c9["1"], "+3V3", "L", 5.08)
         stub_gnd(sch, c9["2"], "D", 2.54)
 
         # --- Dual Right-Edge PLS Headers `J3, J4` <-> Standalone `Digilent PYNQ-Z1` (`U1`) ---
-        j3 = sch.place("PYNQSDR:Header_PLS_7_L", "J3", "PLS_1x07_ADC", g(210.82), g(83.82), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
-        j4 = sch.place("PYNQSDR:Header_PLS_7_L", "J4", "PLS_1x07_PLL", g(210.82), g(132.08), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
+        j3 = sch.place("PYNQSDR:Header_PLS_7_L", "J3", "PLS_1x07_ADC", g(210.82), g(106.68), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
+        j4 = sch.place("PYNQSDR:Header_PLS_7_L", "J4", "PLS_1x07_PLL", g(210.82), g(144.78), footprint="PYNQSDR:PLS_1x07_V", ref_off=(0, -14.8), val_off=(0, 14.8))
         u1 = sch.place("PYNQSDR:Digilent_PYNQ_Z1_UHF", "U1", "Digilent_PYNQ-Z1", g(261.62), g(93.98), exclude_board=True, ref_off=(0, -21.5), val_off=(0, 21.5))
 
         for pnum, nname in (("1", "+3V3"), ("2", "JB_D7_0"), ("3", "JA_D11_8"), ("4", "JA7_OTR"), ("5", "JA6_ADC_CLK"), ("6", "JA4_MRCC")):
@@ -1386,16 +1436,16 @@ def build_p2_uhf_4ghz() -> Dict:
 
         pf.place_grid("J1", 1, 6, ref_dx=2.8, ref_dy=-4.8)
         pf.place_grid("J2", 1, 25, ref_dx=2.8, ref_dy=-4.2)
-        pf.place_grid("J3", 42, 5, ref_dx=-2.4, ref_dy=-2.6)
-        pf.place_grid("J4", 42, 17, ref_dx=-2.4, ref_dy=-2.6)
+        pf.place_grid("J3", 42, 14, ref_dx=-2.4, ref_dy=-2.6)
+        pf.place_grid("J4", 42, 22, ref_dx=-2.4, ref_dy=-2.2)
 
-        pf.place_grid("C1", 4, 6, ref_dx=2.5, ref_dy=-2.2)
-        pf.place_grid("U2", 8, 6, ref_dx=2.5, ref_dy=5.3, body_span=(-1, -2, 3, 2))
-        pf.place_grid("L1", 11, 2, ref_dx=-2.3, ref_dy=2.5)
-        pf.place_grid("R1", 13, 2, ref_dx=2.5, ref_dy=-2.2)
-        pf.place_grid("C2", 14, 4, ref_dx=2.3, ref_dy=2.5)
-        pf.place_grid("C3", 12, 8, ref_dx=2.5, ref_dy=-2.2)
-        pf.place_grid("U3", 16, 7, ref_dx=3.8, ref_dy=-2.9, body_span=(-1, -1, 4, 3))
+        pf.place_grid("C1", 3, 6, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("U2", 12, 6, ref_dx=2.5, ref_dy=5.3, body_span=(-1, -2, 3, 2))
+        pf.place_grid("L1", 15, 2, ref_dx=-2.3, ref_dy=2.5)
+        pf.place_grid("R1", 17, 2, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C2", 18, 4, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("C3", 16, 8, ref_dx=2.5, ref_dy=2.2)
+        pf.place_grid("U3", 25, 7, ref_dx=3.8, ref_dy=-2.9, body_span=(-1, -1, 4, 3))
 
         # Horizontal copper-clad FR4 shield wall (`cols 2..14` at `row 12`) isolating LNA/Mixer from ADF4351
         wx, wy = pf.hole_xy(8, 12)
@@ -1409,13 +1459,13 @@ def build_p2_uhf_4ghz() -> Dict:
 
         pf.place_grid("C4", 15, 16, ref_dx=-2.1, ref_dy=2.5)
         pf.place_grid("R2", 17, 18, ref_dx=2.5, ref_dy=2.2)
-        pf.place_grid("R3", 16, 12, ref_dx=-2.1, ref_dy=3.8)
-        pf.place_grid("R4", 18, 12, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("R3", 17, 16, ref_dx=3.8, ref_dy=-2.2)
+        pf.place_grid("R4", 21, 18, ref_dx=2.5, ref_dy=2.2)
 
-        pf.place_grid("FL1", 21, 6, ref_dx=5.1, ref_dy=-2.4, body_span=(0, 0, 4, 2))
-        pf.place_grid("T1", 27, 7, ref_dx=3.8, ref_dy=-3.8, body_span=(0, -1, 3, 3))
-        pf.place_grid("U5", 32, 4, ref_dx=6.3, ref_dy=-3.2, body_span=(-1, -1, 6, 8))
-        pf.place_grid("R9", 38, 13, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("FL1", 36, 5, ref_dx=5.1, ref_dy=-2.4, body_span=(0, 0, 4, 2))
+        pf.place_grid("T1", 36, 14, angle_deg=180.0, ref_dx=-3.8, ref_dy=1.4, body_span=(-3, -3, 0, 1))
+        pf.place_grid("U5", 33, 16, ref_dx=6.3, ref_dy=-3.2, body_span=(-1, 0, 6, 8))
+        pf.place_grid("R9", 34, 26, ref_dx=2.5, ref_dy=2.2)
 
         pf.place_grid("FB1", 3, 25, ref_dx=2.5, ref_dy=-2.2)
         pf.place_grid("C5", 5, 26, ref_dx=-3.4, ref_dy=2.5, body_span=(-1, 0, 1, 2))
@@ -1428,10 +1478,23 @@ def build_p2_uhf_4ghz() -> Dict:
         pf.place_grid("C9", 20, 23, ref_dx=-2.2, ref_dy=2.5)
         pf.place_grid("R10", 27, 24, ref_dx=2.5, ref_dy=-2.2)
 
+        # Preselector, image filter, gain blocks and their +9 V supply
+        pf.place_grid("FL2", 7, 6, ref_dx=2.5, ref_dy=5.0, body_span=(0, -1, 2, 1))
+        pf.place_grid("FL3", 20, 6, ref_dx=2.5, ref_dy=5.0, body_span=(0, -1, 2, 1))
+        pf.place_grid("U8", 31, 6, ref_dx=3.8, ref_dy=5.0, body_span=(0, -1, 3, 1))
+        pf.place_grid("U9", 40, 10, angle_deg=180.0, ref_dx=-3.8, ref_dy=5.0, body_span=(-3, -1, 0, 1))
+        pf.place_grid("U10", 23, 14, ref_dx=3.8, ref_dy=5.0, body_span=(0, -1, 3, 1))
+        pf.place_grid("J5", 1, 20, ref_dx=2.8, ref_dy=-3.6)
+        pf.place_grid("FB2", 3, 20, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C10", 6, 21, ref_dx=-3.4, ref_dy=2.5, body_span=(-1, 0, 1, 2))
+        pf.place_grid("C11", 35, 2, ref_dx=2.3, ref_dy=2.5)
+        pf.place_grid("C12", 33, 10, ref_dx=2.5, ref_dy=-2.2)
+        pf.place_grid("C13", 28, 13, ref_dx=2.3, ref_dy=2.5)
+
         pf.commit_and_index(extra_mechanicals=[("PYNQSDR:Shield_Wall_FR4_V", "H2", wx, wy, 90.0)])
         pf.route_all_nets(
             priority_clk_nets=["JA6_ADC_CLK", "JA4_MRCC", "CK_SPI_CLK"],
-            power_nets=["+5V_ANA", "+3V3"],
+            power_nets=["+5V_ANA", "+3V3", "+9V_AMP"],
         )
         n_sig_vias, n_gnd_vias = pf.finish_with_gnd_pour_and_stitching()
 

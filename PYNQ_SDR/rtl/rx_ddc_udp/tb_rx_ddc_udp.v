@@ -10,6 +10,7 @@ module tb_rx_ddc_udp;
     reg         ext_adc_otr    = 1'b0;
     reg         pps_in         = 1'b0;
     wire        wake_pulse;
+    wire        rf_env;
     wire        tlast_mon;
     wire        frame_irq;
 
@@ -63,6 +64,7 @@ module tb_rx_ddc_udp;
         .ext_adc_otr        (ext_adc_otr),
         .pps_in             (pps_in),
         .wake_jetson_pulse  (wake_pulse),
+        .rf_env_mon         (rf_env),
         .axis_tlast_mon     (tlast_mon),
         .frame_irq_pulse    (frame_irq),
         .ext_dma_ctrl_en    (1'b0),
@@ -212,11 +214,17 @@ module tb_rx_ddc_udp;
     integer    cap_idx    = 0;
     integer    pkt_seen   = 0;
     integer    wake_seen  = 0;
+    integer    env_err    = 0;
+    reg        env_seen   = 1'b0;
     integer    irq_seen   = 0;
 
     always @(posedge clk_65m) begin
         if (wake_pulse)
             wake_seen <= wake_seen + 1;
+        if (wake_pulse && !rf_env)
+            env_err <= env_err + 1;
+        if (rf_env)
+            env_seen <= 1'b1;
         if (frame_irq)
             irq_seen <= irq_seen + 1;
 
@@ -293,6 +301,10 @@ module tb_rx_ddc_udp;
 
         if ((ptp1 - ptp0) < 64'd1008246 || (ptp1 - ptp0) > 64'd1008247) begin
             $display("FAIL: Unexpected inter-packet PTP delta %0d ns", ptp1 - ptp0);
+            $finish(1);
+        end
+        if (!env_seen || env_err != 0) begin
+            $display("FAIL: RF_ENV low during %0d wake pulses (seen=%0d)", env_err, env_seen);
             $finish(1);
         end
         if (wake_seen < 3 || cap_words[1028 + 1][31:24] == 8'h00) begin

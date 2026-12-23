@@ -10,12 +10,12 @@ set_property IOSTANDARD LVCMOS33 [get_ports {pps_3v3_out}]
 set_property PACKAGE_PIN V18 [get_ports {wake_3v3_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {wake_3v3_out}]
 
-# IO11 (R17): LogicTracer reference mirror strobe (3.3 V)
+# IO11 (R17): WAKE mirror on the UDP_STRB line (LogicTracer reference, J501 J31 pin 3)
 set_property PACKAGE_PIN R17 [get_ports {tracer_ref_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {tracer_ref_out}]
 
-# IO7 (U17): Optional 3.3 V return CFAR_HIT loopback input for hardware RTT counter
-set_property PACKAGE_PIN U17 [get_ports {cfar_hit_in}]
+# IO12 (P18): return CFAR_HIT from J501 J31 pin 5 for hardware RTT counter
+set_property PACKAGE_PIN P18 [get_ports {cfar_hit_in}]
 set_property IOSTANDARD LVCMOS33 [get_ports {cfar_hit_in}]
 set_property PULLDOWN true [get_ports {cfar_hit_in}]
 

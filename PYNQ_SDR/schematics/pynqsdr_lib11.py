@@ -286,6 +286,35 @@ def build_symbols() -> None:
     )
     syms.append(
         make_box_symbol11(
+            "RF_BPF_SIP3",
+            "FL",
+            10.16,
+            10.16,
+            [
+                ("1", "IN", "passive", "L", 2.54),
+                ("2", "GND", "passive", "B", 0.0),
+                ("3", "OUT", "passive", "R", 2.54),
+            ],
+            "PYNQSDR:Module_RF_BPF_SIP3",
+        )
+    )
+    syms.append(
+        make_box_symbol11(
+            "RF_Gain_SIP4",
+            "U",
+            12.70,
+            10.16,
+            [
+                ("1", "IN", "input", "L", 2.54),
+                ("2", "GND", "power_in", "L", -2.54),
+                ("3", "OUT", "passive", "R", 2.54),
+                ("4", "+9V", "power_in", "R", -2.54),
+            ],
+            "PYNQSDR:Module_RF_Gain_SIP4",
+        )
+    )
+    syms.append(
+        make_box_symbol11(
             "ADE25MH_NPN476",
             "U",
             15.24,
@@ -903,6 +932,22 @@ def _build_adapters_and_modules() -> None:
     gfx = fp_rect_dual_fab(-1.5, -3.8, 2 * PITCH + 1.5, 3.8, NS, fp_lna)
     pads = [tht_pad11(n, px, py, NS, shape="rect" if n == "1" else "roundrect") for n, px, py in lna_pads]
     write_mod_file11(PRETTY_DIR, fp_lna, "SPF5189Z SOT-89 LNA on SKV484 SIP-3 adapter", pads, [f"{fp_lna}.wrl"], SHAPES_REL, NS, extra_graphics=gfx)
+
+    # 2a. Swappable band-pass filter and biased gain-block modules on SIP pins
+    for fp_name, names, body_clr, desc in (
+        ("Module_RF_BPF_SIP3", ("1", "2", "3"), CLR_STEEL, "Plug-in ceramic band-pass filter module, SIP-3"),
+        ("Module_RF_Gain_SIP4", ("1", "2", "3", "4"), CLR_IC_BLACK, "MMIC gain-block module with bias network, SIP-4"),
+    ):
+        span = (len(names) - 1) * PITCH
+        vb = VrmlBuilder()
+        for i in range(len(names)):
+            _add_pls_pin_3d(vb, i * PITCH, 0.0)
+        vb.add_box(span / 2, 0.0, 5.2, span + 2.4, 7.0, 1.4, CLR_PCB_GREEN, shininess=0.38)
+        vb.add_box(span / 2, 0.0, 6.5, 3.0, 2.0, 1.3, body_clr, shininess=0.40)
+        vb.save(SHAPES_DIR / f"{fp_name}.wrl")
+        gfx = fp_rect_dual_fab(-1.2, -3.5, span + 1.2, 3.5, NS, fp_name)
+        pads = [tht_pad11(n, i * PITCH, 0.0, NS, shape="rect" if n == "1" else "roundrect") for i, n in enumerate(names)]
+        write_mod_file11(PRETTY_DIR, fp_name, desc, pads, [f"{fp_name}.wrl"], SHAPES_REL, NS, extra_graphics=gfx)
 
     # 3. `Adapter_NPN476_ADE25MH`: Mini-Circuits ADE-25MH DBM on NPN476 DIP-6 carrier (`7.62 x 5.08 mm`)
     fp_mix = "Adapter_NPN476_ADE25MH"

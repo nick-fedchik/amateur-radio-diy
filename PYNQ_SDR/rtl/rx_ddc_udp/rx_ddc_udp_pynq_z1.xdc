@@ -32,12 +32,21 @@ set_property IOSTANDARD LVCMOS33 [get_ports {adc_otr}]
 set_property PACKAGE_PIN U18 [get_ports {adc_clk_o}]
 set_property IOSTANDARD LVCMOS33 [get_ports {adc_clk_o}]
 
-# Heterogeneous Orin Sync & LogicTracer Header (Part 3 Fig. 1)
-set_property PACKAGE_PIN T16 [get_ports {pps_in}]
-set_property IOSTANDARD LVCMOS33 [get_ports {pps_in}]
+# Heterogeneous Orin Sync & LogicTracer Header (Part 3 Fig. 1, ChipKit outer row)
+# IO8 RF_ENV, IO9 WAKE_IRQ (J31 pin 7), IO10 1PPS (J31 pin 9), IO11 UDP_STRB (J31 pin 3),
+# IO12 CFAR_HIT (J31 pin 5), IO13 AXIS_TLAST
+set_property PACKAGE_PIN V17 [get_ports {rf_env_out}]
+set_property IOSTANDARD LVCMOS33 [get_ports {rf_env_out}]
 set_property PACKAGE_PIN V18 [get_ports {wake_jetson_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {wake_jetson_out}]
-set_property PACKAGE_PIN R17 [get_ports {axis_tlast_out}]
+set_property PACKAGE_PIN T16 [get_ports {pps_in}]
+set_property IOSTANDARD LVCMOS33 [get_ports {pps_in}]
+set_property PACKAGE_PIN R17 [get_ports {udp_strb_out}]
+set_property IOSTANDARD LVCMOS33 [get_ports {udp_strb_out}]
+set_property PACKAGE_PIN P18 [get_ports {cfar_hit_in}]
+set_property IOSTANDARD LVCMOS33 [get_ports {cfar_hit_in}]
+set_property PULLDOWN true [get_ports {cfar_hit_in}]
+set_property PACKAGE_PIN N17 [get_ports {axis_tlast_out}]
 set_property IOSTANDARD LVCMOS33 [get_ports {axis_tlast_out}]
 
 # Status LEDs LD0..LD3

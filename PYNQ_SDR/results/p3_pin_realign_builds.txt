@@ -1,0 +1,20 @@
+Rebuild after aligning the FPGA pins with the p3-hetero-sync board
+Toolchain: Yosys + nextpnr-xilinx (OpenXC7) + prjxray, target xc7z020clg400-1, 65.000 MHz
+Status: built and timing-clean, NOT yet run on silicon.
+The live measurements in the other reports of this directory used the previous bitstreams.
+
+Pins (LVCMOS33)
+  V17 RF_ENV | V18 WAKE_IRQ | T16 PPS_IN | R17 UDP_STRB | P18 CFAR_HIT | N17 AXIS_TLAST
+
+rx_ddc_udp_ps7_top
+  Fmax 81.74 MHz | 16957 SLICE_LUTX | 13565 SLICE_FFX | 16 DSP48E1 | 5 RAMB18E1 | 2 RAMB36E1
+  sha256 76434b124666560850d5b396dc386668f89f32ce174d5db0cead8eb76268d3a3  (.bin, 4045564 bytes)
+
+p3_sync_ps7_top
+  Fmax 79.14 MHz | 2305 SLICE_LUTX | 1171 SLICE_FFX | 0 DSP48E1 | 0 BRAM
+  sha256 1651fc1159a076df96ac58854c1a75f5ae9836a6875995fcb7550ec535d260b1  (.bin, 4045564 bytes)
+
+Notes
+  UDP_STRB marks the frame commit to DDR3, not the Ethernet departure.
+  AXIS_TLAST and UDP_STRB are stretched to 8 clocks (123 ns).
+  nextpnr-xilinx emits no PULLDOWN bits: the host must drive CFAR_HIT low before a run.

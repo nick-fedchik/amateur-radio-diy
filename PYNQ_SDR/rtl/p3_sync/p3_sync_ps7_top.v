@@ -10,8 +10,8 @@
  *   - Drives cold-check-safe 3.3 V test strobes:
  *       * `pps_3v3_out`    (T16 / IO10) -> 220 Ohm -> TXS0108E B2 -> A2 -> J501 J31 pin 9
  *       * `wake_3v3_out`   (V18 / IO9)  -> 220 Ohm -> TXS0108E B1 -> A1 -> J501 J31 pin 7
- *       * `tracer_ref_out` (R17 / IO11) -> RP2040 LogicTracer reference channel
- *   - Measures hardware round-trip latency on optional return loopback `cfar_hit_in` (U17 / IO7)
+ *       * `tracer_ref_out` (R17 / IO11) -> UDP_STRB line: LogicTracer reference and J501 J31 pin 3
+ *   - Measures hardware round-trip latency on optional return loopback `cfar_hit_in` (P18 / IO12)
  */
 module p3_sync_ps7_top (
     output wire       pps_3v3_out,

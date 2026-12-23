@@ -13,6 +13,9 @@ module rx_ddc_udp_ps7_top (
     input  wire        pps_in,
     output wire        wake_jetson_out,
     output wire        axis_tlast_out,
+    output wire        rf_env_out,
+    output wire        udp_strb_out,
+    input  wire        cfar_hit_in,
     output wire  [3:0] leds
 );
     wire [3:0] fclk_clk;
@@ -79,6 +82,8 @@ module rx_ddc_udp_ps7_top (
     wire        frame_irq_pulse;
     wire        wake_pulse;
     wire        tlast_pulse;
+    wire        rf_env;
+    reg   [1:0] cfar_sync = 2'b00;
     wire        irq_f2p1;
 
     // Coalesce frame_irq_pulse every `target_bursts` completed 4112-byte frames & support oneshot stop
@@ -162,7 +167,7 @@ module rx_ddc_udp_ps7_top (
         .dma_done_in        (oneshot_done),
         .last_bresp_in      (dma_last_bresp),
         .dma_err_in         (dma_err),
-        .app_status_in      ({6'd0, adc_otr, wake_pulse}),
+        .app_status_in      ({5'd0, cfar_sync[1], adc_otr, wake_pulse}),
         .wr_offset_in       (dma_wr_off),
         .burst_count_in     (dma_wr_cnt),
         .ev_block_done_in   (ev_block_done),
@@ -198,6 +203,7 @@ module rx_ddc_udp_ps7_top (
         .ext_adc_otr        (adc_otr),
         .pps_in             (pps_in),
         .wake_jetson_pulse  (wake_pulse),
+        .rf_env_mon         (rf_env),
         .axis_tlast_mon     (tlast_pulse),
         .frame_irq_pulse    (frame_irq_pulse),
         .ext_dma_ctrl_en    (1'b1),
@@ -261,21 +267,33 @@ module rx_ddc_udp_ps7_top (
     reg [25:0] hb_cnt      = 26'd0;
     reg  [7:0] pkt_led_div = 8'd0;
     reg  [7:0] wake_stretch = 8'd0;
+    // 8-clock (123 ns) strobes: long enough for TXS0108E and a 100 MHz RP2040 PIO sampler
+    reg  [7:0] tlast_stretch = 8'd0;
+    reg  [7:0] frame_stretch = 8'd0;
     always @(posedge clk_65m) begin
         if (!rst_n) begin
             hb_cnt       <= 26'd0;
             pkt_led_div  <= 8'd0;
             wake_stretch <= 8'd0;
+            tlast_stretch <= 8'd0;
+            frame_stretch <= 8'd0;
+            cfar_sync     <= 2'b00;
         end else begin
             hb_cnt       <= hb_cnt + 26'd1;
             wake_stretch <= {wake_stretch[6:0], wake_pulse};
+            tlast_stretch <= {tlast_stretch[6:0], tlast_pulse};
+            frame_stretch <= {frame_stretch[6:0], frame_irq_pulse};
+            cfar_sync     <= {cfar_sync[0], cfar_hit_in};
             if (frame_irq_pulse)
                 pkt_led_div <= pkt_led_div + 8'd1;
         end
     end
 
     assign wake_jetson_out = |wake_stretch;
-    assign axis_tlast_out  = tlast_pulse;
+    assign axis_tlast_out  = |tlast_stretch;
+    assign rf_env_out      = rf_env;
+    // Frame committed to DDR3 (last AXI BRESP); the PL cannot see the actual GbE departure
+    assign udp_strb_out    = |frame_stretch;
     assign leds            = led_ctrl ^ {hb_cnt[25], irq_f2p1, pkt_led_div[7], eff_dma_en};
 
     (* keep *) PS7 ps7_i (

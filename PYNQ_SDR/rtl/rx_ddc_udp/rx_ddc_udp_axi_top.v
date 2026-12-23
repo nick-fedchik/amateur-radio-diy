@@ -27,6 +27,7 @@ module rx_ddc_udp_axi_top (
     input  wire        ext_adc_otr,
     input  wire        pps_in,
     output wire        wake_jetson_pulse,
+    output wire        rf_env_mon,
     output wire        axis_tlast_mon,
     output wire        frame_irq_pulse,
 
@@ -205,6 +206,7 @@ module rx_ddc_udp_axi_top (
         .m_axis_tready     (framer_tready),
         .m_axis_tlast      (framer_tlast),
         .wake_jetson_pulse (wake_jetson_pulse),
+        .rf_env            (rf_env_mon),
         .fifo_level        (framer_fifo_lvl),
         .drop_grp_cnt      (framer_drop_cnt)
     );

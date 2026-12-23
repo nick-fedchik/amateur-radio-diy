@@ -143,7 +143,7 @@ static int dump_status(int fd) {
            pps_p, (double)pps_p / 65e6, pps_w, (double)pps_w / 65e3, pps_c);
     printf("  WAKE (V18 / IO9)  : period=%" PRIu32 " cyc (%.3f us), width=%" PRIu32 " cyc (%.3f us), emitted=%" PRIu32 " / target=%" PRIu32 "\n",
            wake_p, (double)wake_p / 65.0, wake_w, (double)wake_w / 65.0, wake_c, target);
-    printf("  CFAR (U17 / IO7)  : captured=%" PRIu32 ", last_rtt=%" PRIu32 " cyc (%.3f us)\n",
+    printf("  CFAR (P18 / IO12) : captured=%" PRIu32 ", last_rtt=%" PRIu32 " cyc (%.3f us)\n",
            cfar_c, rtt_cyc, (double)rtt_cyc / 65.0);
     return 0;
 }
