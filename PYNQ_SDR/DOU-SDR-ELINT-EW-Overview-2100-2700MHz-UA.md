@@ -522,8 +522,8 @@ TRANSEC ускладнює розпізнавання системи, але н�
 | COMSEC | *Communications Security* — безпека зв’язку |
 | CRPA | *Controlled Reception Pattern Antenna* — антенна решітка з керованою діаграмою приймання |
 | CSS | *Chirp Spread Spectrum* — розширення спектра лінійною частотною модуляцією |
-| DSSS | *Direct-Sequence Spread Spectrum* — розширення спектра прямою послідовністю |
 | DARPA | *Defense Advanced Research Projects Agency* — агентство перспективних оборонних досліджень США |
+| DSSS | *Direct-Sequence Spread Spectrum* — розширення спектра прямою послідовністю |
 | EA | *Electronic Attack* — електронна атака |
 | ECCM | *Electronic Counter-Countermeasures* — попередня назва електронного захисту |
 | EP | *Electronic Protection* — електронний захист |
