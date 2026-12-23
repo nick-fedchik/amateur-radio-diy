@@ -315,15 +315,15 @@ def build_p3_latency_budget():
     def pulse(t_arr, t0, t1):
         return ((t_arr >= t0) & (t_arr <= t1)).astype(float)
 
-    ch0 = pulse(t, 0.000, 1.450)                      # RF Envelope detect on PYNQ P14
+    ch0 = pulse(t, 0.000, 1.450)                      # RF Envelope detect on PYNQ V17 (IO8)
     ch1 = pulse(t, 1.008, 1.032)                      # AXIS TLAST (256 IQ samples @ 253.9 kSPS = 1.008 ms)
-    ch2 = pulse(t, 1.145, 1.195)                      # Orin recvmmsg zero-copy UDP strobe
+    ch2 = pulse(t, 1.145, 1.195)                      # UDP_STRB, frame sent (R17 / J31 pin 3)
     ch3 = pulse(t, 1.642, 1.880)                      # Orin cuFFT + 2D CA-CFAR + TensorRT FP16 alarm (J31 pin 5)
 
     traces = [
-        (ch0, 3.3, "#dc2626", "CH0: PYNQ P14 (детектор РЧ-імпульсу)"),
-        (ch1, 2.2, "#d97706", "CH1: PYNQ R17 (AXI-Stream TLAST, кадр 256 відл.)"),
-        (ch2, 1.1, "#0284c7", "CH2: Orin J31 (прийом UDP recvmmsg у LPDDR5)"),
+        (ch0, 3.3, "#dc2626", "CH0: PYNQ V17 (детектор РЧ-імпульсу)"),
+        (ch1, 2.2, "#d97706", "CH1: PYNQ N17 (AXI-Stream TLAST, кадр 256 відл.)"),
+        (ch2, 1.1, "#0284c7", "CH2: PYNQ R17, J31 pin 3 (UDP-кадр передано)"),
         (ch3, 0.0, "#059669", "CH3: J31 pin 5 (cuFFT + CA-CFAR + TensorRT FP16)"),
     ]
     for sig, y0, col, lbl in traces:

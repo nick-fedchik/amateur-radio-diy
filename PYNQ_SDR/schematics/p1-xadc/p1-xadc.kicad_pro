@@ -817,7 +817,7 @@
       {
         "filename": "p1-xadc.kicad_sch",
         "name": "",
-        "uuid": "07141aa1-e36e-44fe-a15c-658c9c6a50c2"
+        "uuid": "6a51be1c-940e-44b4-ac31-9d9a9b37aefa"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "07141aa1-e36e-44fe-a15c-658c9c6a50c2",
+      "6a51be1c-940e-44b4-ac31-9d9a9b37aefa",
       ""
     ]
   ],

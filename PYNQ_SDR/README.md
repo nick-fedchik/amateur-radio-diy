@@ -18,7 +18,7 @@
 |---|---|
 | [Архітектурне мемо](DOU-DIY-SDR-PYNQ-Z1-Architecture-Memo-UA.md) | склад комплексу, розподіл обчислень, виводи, конструктив |
 | [Частина 1](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md) | двоканальний XADC, пряме оцифрування КХ на AD9226, DDC у Verilog |
-| [Частина 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md) | векторний аналізатор кіл 1–30 МГц і тракт 50 МГц – 4,4 ГГц |
+| [Частина 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md) | векторний аналізатор кіл 1–30 МГц і проєкт приймального тракту до 2,5 ГГц |
 | [Частина 3](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md) | зв’язка з Jetson: PTP, 2D CA-CFAR, класифікація модуляцій |
 
 ## Макетні плати
@@ -32,10 +32,12 @@
 | Квадратурні входи XADC | SKV230, 50 × 70 мм | [SVG](../docs/kicad11/pynq-sdr-p1-xadc-schematic.svg) | [2D](img/pynq-sdr-p1-xadc-wiring.png), [3D](img/pynq-sdr-p1-xadc-3d-wiring-top.png) | [2D](img/pynq-sdr-p1-xadc-wiring-bottom.png), [3D](img/pynq-sdr-p1-xadc-3d-wiring-bottom.png) |
 | Пряме оцифрування КХ | SKV232, 70 × 90 мм | [SVG](../docs/kicad11/pynq-sdr-p1-ad9226-schematic.svg) | [2D](img/pynq-sdr-p1-ad9226-wiring.png), [3D](img/pynq-sdr-p1-ad9226-3d-wiring-top.png) | [2D](img/pynq-sdr-p1-ad9226-wiring-bottom.png), [3D](img/pynq-sdr-p1-ad9226-3d-wiring-bottom.png) |
 | Векторний аналізатор кіл | SKV173, 80 × 120 мм | [SVG](../docs/kicad11/pynq-sdr-p2-vna-tx-schematic.svg) | [2D](img/pynq-sdr-p2-vna-wiring.png), [3D](img/pynq-sdr-p2-vna-3d-wiring-top.png) | [2D](img/pynq-sdr-p2-vna-wiring-bottom.png), [3D](img/pynq-sdr-p2-vna-3d-wiring-bottom.png) |
-| Конвертер 50 МГц – 4,4 ГГц | SKV173, 80 × 120 мм | [SVG](../docs/kicad11/pynq-sdr-p2-uhf-4ghz-schematic.svg) | [2D](img/pynq-sdr-p2-uhf-wiring.png), [3D](img/pynq-sdr-p2-uhf-3d-wiring-top.png) | [2D](img/pynq-sdr-p2-uhf-wiring-bottom.png), [3D](img/pynq-sdr-p2-uhf-3d-wiring-bottom.png) |
+| Конвертер до 2,5 ГГц (неповний) | SKV173, 80 × 120 мм | [SVG](../docs/kicad11/pynq-sdr-p2-uhf-4ghz-schematic.svg) | [2D](img/pynq-sdr-p2-uhf-wiring.png), [3D](img/pynq-sdr-p2-uhf-3d-wiring-top.png) | [2D](img/pynq-sdr-p2-uhf-wiring-bottom.png), [3D](img/pynq-sdr-p2-uhf-3d-wiring-bottom.png) |
 | Міст рівнів PYNQ-Z1 – Jetson | SKV230, 50 × 70 мм | [SVG](../docs/kicad11/pynq-sdr-p3-hetero-sync-schematic.svg) | [2D](img/pynq-sdr-p3-orin-wiring.png), [3D](img/pynq-sdr-p3-orin-3d-wiring-top.png) | [2D](img/pynq-sdr-p3-orin-wiring-bottom.png), [3D](img/pynq-sdr-p3-orin-3d-wiring-bottom.png) |
 
 Нижні монтажні види дзеркальні: так плату видно під час паяння.
+
+Схема конвертера поки містить лише основу тракту. Для розрахункової чутливості до неї треба додати преселектор, підсилювач гетеродина і підсилювач проміжної частоти; розрахунок наведено в [Частині 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md).
 
 ## Структура каталогу
 
@@ -80,7 +82,8 @@ make -C rtl all
 # Програми для Jetson AGX Orin (потрібні CUDA і, за наявності, TensorRT)
 make -C host_orin
 
-# Перевірка схем і плат усього репозиторію (KiCad 11)
+# Перевірка схем і плат усього репозиторію (KiCad 11):
+# ERC, DRC, відповідність плати схемі, перелік кіл SDR-плат
 make -C .. verify
 ```
 
@@ -88,6 +91,7 @@ make -C .. verify
 
 ## Перед підключенням живлення
 
+- На клемники живлення плат із LT3042 подавайте 6 В (допустимо 5,5–6,5 В). Від 5 В стабілізатор із виходом 4,99 В не працюватиме як слід.
 - Входи й виходи Jetson працюють із рівнем 1,8 В. Сигнали 3,3 В від PYNQ-Z1 подавайте лише через міст рівнів.
 - На виводах 1 і 2 колодки J31 носія reServer J501 є 12 В. Перевірте орієнтацію роз’єму та налаштування виводів за [Частиною 3](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md).
 

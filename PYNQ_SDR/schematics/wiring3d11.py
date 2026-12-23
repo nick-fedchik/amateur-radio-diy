@@ -318,7 +318,7 @@ def net_role(net: str) -> str:
     n = net.upper()
     if n == "GND":
         return "gnd"
-    if re.search(r"[35]V[0-9]*|1V8|1V65|\+5V", n):
+    if re.search(r"-VIN\)|\(U\d-(EN|OUT)\)|[35]V[0-9]*|1V8|2V80|\+5V", n):
         return "power"
     if re.search(r"CLK0|CLK_65M|ADC_CLK|DAC_CLK|MRCC|ODDR|1PPS", n) and "SPI" not in n:
         return "clock"

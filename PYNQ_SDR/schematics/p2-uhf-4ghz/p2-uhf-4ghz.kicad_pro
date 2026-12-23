@@ -817,7 +817,7 @@
       {
         "filename": "p2-uhf-4ghz.kicad_sch",
         "name": "",
-        "uuid": "d3ee1358-eb44-409f-a52f-b42dea33e404"
+        "uuid": "4a4adc06-d6dd-403b-97ad-2c911f95d5cc"
       }
     ],
     "used_designators": "",
@@ -825,7 +825,7 @@
   },
   "sheets": [
     [
-      "d3ee1358-eb44-409f-a52f-b42dea33e404",
+      "4a4adc06-d6dd-403b-97ad-2c911f95d5cc",
       ""
     ]
   ],

@@ -50,7 +50,7 @@
 		)
 		(symbol "Term_KF301_2P_1_1"
 			(pin passive line (at 7.62 2.54 180) (length 2.54)
-				(name "+5V_IN" (effects (font (size 1.15 1.15))))
+				(name "VIN" (effects (font (size 1.15 1.15))))
 				(number "1" (effects (font (size 1.0 1.0))))
 			)
 			(pin passive line (at 7.62 -2.54 180) (length 2.54)

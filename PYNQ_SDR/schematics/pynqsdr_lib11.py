@@ -209,7 +209,7 @@ def build_symbols() -> None:
 
     # Perimeter RF & Power connectors
     syms.append(make_box_symbol11("SMA_50R", "J", 10.16, 10.16, [("1", "SIG", "passive", "R", 2.54), ("2", "GND", "passive", "R", -2.54)], "PYNQSDR:SMA_Perim_L"))
-    syms.append(make_box_symbol11("Term_KF301_2P", "J", 10.16, 10.16, [("1", "+5V_IN", "passive", "R", 2.54), ("2", "GND", "passive", "R", -2.54)], "PYNQSDR:KF301_2Pin_V"))
+    syms.append(make_box_symbol11("Term_KF301_2P", "J", 10.16, 10.16, [("1", "VIN", "passive", "R", 2.54), ("2", "GND", "passive", "R", -2.54)], "PYNQSDR:KF301_2Pin_V"))
 
     # 2.54 mm PLS pin headers (connecting perfboard to off-board PYNQ-Z1 / Orin / RP2040)
     syms.append(_pls_header_symbol("Header_PLS_4_L", 4, "L", "PYNQSDR:PLS_1x04_V"))

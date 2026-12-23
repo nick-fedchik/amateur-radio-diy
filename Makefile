@@ -32,4 +32,5 @@ dsp-plots:
 
 verify:
 	$(KICAD11_PY) $(RC_SCH_DIR)/kipy_engine11.py --verify-repo
+	python3 $(PYNQ_SCH_DIR)/netcheck11.py
 
