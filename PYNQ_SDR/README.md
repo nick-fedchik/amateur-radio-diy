@@ -20,7 +20,7 @@
 | [Частина 1](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part1-XADC-AD9226-DDC-UA.md) | двоканальний XADC, пряме оцифрування КХ на AD9226, DDC у Verilog |
 | [Частина 2](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part2-TX-Undersampling-VNA-4GHz-UA.md) | векторний аналізатор кіл 1–30 МГц і проєкт приймального тракту до 2,5 ГГц |
 | [Частина 3](DOU-PYNQ-Z1-DIY-FPGA-SDR-Part3-Jetson-Orin-cuFFT-TensorRT-UA.md) | зв’язка з Jetson: PTP, 2D CA-CFAR, класифікація модуляцій |
-| [Огляд РЕР/РЕБ, 2100–2700 МГц](DOU-SDR-ELINT-EW-Overview-2100-2700MHz-UA.md) | застосування SDR у військовій розвідці та боротьбі, план розширення приймача |
+| [Огляд РЕР/РЕБ, 2100–2700 МГц](DOU-SDR-ELINT-EW-Overview-2100-2700MHz-UA.md) | застосування SDR у військовій розвідці та боротьбі, методи радіоелектронного захисту, план розширення приймача |
 
 ## Макетні плати
 
